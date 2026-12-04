@@ -17,7 +17,7 @@ from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
 from .settings import Settings, TalkiesError, failure, success
-from .transcript import Transcript
+from .transcript import Transcript, tail
 
 _SAMPLE_RATE = 16000
 _FRAME_BYTES = 3200  # 100 ms; under the Talkies default 64 KiB frame limit.
@@ -119,6 +119,7 @@ class TalkiesStreamSession(TranscriptionStreamSession):
         self._last_audio: float = monotonic()
         self._idle: float = settings.idle_timeout_s
         self._padding: int = settings.tail_padding_ms * (_SAMPLE_RATE * 2 // 1000)
+        self._tail_words: int = settings.partial_tail_words
         self._deadline: float | None = None
         self._stop_error: str | None = None
         self._result: dict[str, Any] = {}
@@ -182,7 +183,7 @@ class TalkiesStreamSession(TranscriptionStreamSession):
 
     def partial_transcript(self) -> str:
         with self._lock:
-            return self._partial
+            return tail(self._partial, self._tail_words)
 
     def finalize(self) -> dict[str, Any]:
         with self._lock:

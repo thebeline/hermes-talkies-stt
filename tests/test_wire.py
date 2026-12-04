@@ -28,7 +28,8 @@ def test_websocket_accepts_split_samples_and_waits_for_stats(tmp_path: Path, mon
         for frame in ws:
             if isinstance(frame, str):
                 received["end"] = json.loads(frame)
-                ws.send('{"type":"final","text":"ONE TWO"}')
+                ws.send('{"type":"partial","text":"ONE TWO THREE FOUR FIVE"}')
+                ws.send('{"type":"final","text":"ONE TWO THREE FOUR FIVE"}')
                 sent_final.set()
                 if send_stats.wait(3):
                     ws.send('{"type":"stats","canceled":false}')
@@ -42,7 +43,8 @@ def test_websocket_accepts_split_samples_and_waits_for_stats(tmp_path: Path, mon
     with serve(talkies, "127.0.0.1", 0) as server:
         port = server.socket.getsockname()[1]
         (tmp_path / "config.yaml").write_text(f"stt:\n  talkies:\n    url: ws://127.0.0.1:{port}/\n"
-                                             "    partial_mode: snapshot\n    tail_padding_ms: 10\n", encoding="utf-8")
+                                             "    partial_mode: snapshot\n    tail_padding_ms: 10\n"
+                                             "    partial_tail_words: 3\n", encoding="utf-8")
         listener = Thread(target=server.serve_forever, daemon=True)
         listener.start()
         try:
@@ -55,14 +57,17 @@ def test_websocket_accepts_split_samples_and_waits_for_stats(tmp_path: Path, mon
                 try:
                     assert sent_final.wait(3)
                     deadline = monotonic() + 2
-                    while session.partial_transcript() != "ONE TWO" and monotonic() < deadline:
+                    while session.partial_transcript() != "… THREE FOUR FIVE" and monotonic() < deadline:
                         sleep(0.01)
-                    assert session.partial_transcript() == "ONE TWO"
+                    # The display-only partial is bounded to the newest words, while the
+                    # transcript the composer commits is the full hypothesis.
+                    assert session.partial_transcript() == "… THREE FOUR FIVE"
                     assert not final.done(), "finalize must not return on final before stats"
                 finally:
                     send_stats.set()
-                assert final.result(timeout=3)["transcript"] == "ONE TWO"
-            assert session.finalize() == {"success": True, "provider": "talkies", "transcript": "ONE TWO"}
+                assert final.result(timeout=3)["transcript"] == "ONE TWO THREE FOUR FIVE"
+            assert session.finalize() == {"success": True, "provider": "talkies",
+                                          "transcript": "ONE TWO THREE FOUR FIVE"}
         finally:
             server.shutdown()
             listener.join(timeout=3)

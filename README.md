@@ -33,6 +33,7 @@ stt:
     tail_padding_ms: 500
     idle_timeout_s: 25
     partial_mode: auto
+    partial_tail_words: 12
 ```
 
 Put the Talkies bearer token in the same profile's `$HERMES_HOME/.env` as `TALKIES_STT_TOKEN=<your token>`, or supply it to the gateway process environment. Do not put the token in `config.yaml` or the URL. The provider reads `stt.talkies` through Hermes's `load_config()` and resolves `token_env` through its profile-aware `get_env_value()` at call time.[1][2]
@@ -49,6 +50,7 @@ Use `plugins.isolation: in_process` for this profile: the live adapter calls a P
 | `tail_padding_ms` | Defaults to `500` (range 0–10000). Zero PCM sent at normal stop, without a real-time sleep. Set `0` to disable; the tested Sherpa utterance lost the final `S` without padding. |
 | `idle_timeout_s` | Defaults to `25`. The plugin cancels and closes an abandoned stream after this long without new audio frames. It does not measure how long the speaker is silent. |
 | `partial_mode` | `auto` (default) maps Nemotron to `delta` and Sherpa to `snapshot`; other models default to `snapshot`. Override with `snapshot` or `delta` as appropriate for your server. |
+| `partial_tail_words` | Defaults to `12` (range 0–1000). Hermes renders the live partial in a single-line pill that truncates from the front, so the newest words are hidden once the hypothesis outgrows it. The plugin returns only the last N whole words of the hypothesis, prefixed `… ` when truncated. Set `0` to return the full hypothesis (pre-tail behavior). `finalize()` always returns the full transcript regardless of this setting. |
 | `language` | Optional Hermes language hint; the plugin sends `en` if Hermes does not supply one. Vocabulary prompts are not supported by the Talkies streaming wire, and Talkies ignores the optional REST prompt.[1][7] |
 
 ## Verify a live round trip

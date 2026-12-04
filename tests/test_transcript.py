@@ -6,7 +6,7 @@ from typing import Literal
 
 import pytest
 
-from plugin.transcript import Transcript
+from plugin.transcript import Transcript, tail
 
 
 @pytest.mark.parametrize(
@@ -48,6 +48,26 @@ def test_whole_hypothesis_across_revisions_and_segments(
             message["words"] = [{"word": word, "start": 0.0, "end": 0.1, "confidence": 0.9} for word in words]
         transcript.apply(message)
         assert transcript.text == expected
+
+
+@pytest.mark.parametrize(
+    ("hypothesis", "words", "expected"),
+    [
+        # Short text is unchanged; 0 keeps the whole hypothesis (old behavior).
+        ("ONE TWO THREE", 12, "ONE TWO THREE"),
+        ("ONE TWO THREE", 3, "ONE TWO THREE"),
+        ("ONE TWO", 0, "ONE TWO"),
+        ("", 12, ""),
+        # Long text keeps only the newest words, prefixed when truncated.
+        ("ONE TWO THREE FOUR FIVE", 3, "… THREE FOUR FIVE"),
+        ("ONE TWO THREE FOUR", 1, "… FOUR"),
+        # Non-default word counts work too.
+        ("ONE TWO THREE FOUR FIVE", 5, "ONE TWO THREE FOUR FIVE"),
+        ("ONE TWO THREE FOUR FIVE", 4, "… TWO THREE FOUR FIVE"),
+    ],
+)
+def test_tail_returns_newest_words(hypothesis: str, words: int, expected: str) -> None:
+    assert tail(hypothesis, words) == expected
 
 
 def test_empty_final_after_endpoint_keeps_the_committed_text() -> None:

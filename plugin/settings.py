@@ -34,6 +34,7 @@ class Settings:
     tail_padding_ms: int
     idle_timeout_s: float
     mode: PartialMode
+    partial_tail_words: int
 
     @property
     def auth_headers(self) -> dict[str, str]:
@@ -108,7 +109,11 @@ def load_settings(*, model: str | None = None) -> Settings:
     idle = section.get("idle_timeout_s", 25)
     if type(idle) not in (int, float) or not math.isfinite(idle) or idle <= 0:
         raise TalkiesError("stt.talkies.idle_timeout_s must be a positive number of seconds")
-    return Settings(ws_url, rest_url, resolved_model, _token(section), padding, float(idle), partial_mode)
+    tail_words = section.get("partial_tail_words", 12)
+    if type(tail_words) is not int or not 0 <= tail_words <= 1000:
+        raise TalkiesError("stt.talkies.partial_tail_words must be an integer from 0 to 1000")
+    return Settings(ws_url, rest_url, resolved_model, _token(section), padding, float(idle),
+                    partial_mode, tail_words)
 
 
 def success(text: str) -> dict[str, Any]:

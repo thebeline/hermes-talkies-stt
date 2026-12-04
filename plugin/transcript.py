@@ -9,6 +9,24 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
+def tail(hypothesis: str, words: int = 12) -> str:
+    """The last ``words`` words of ``hypothesis`` for the display-only partial.
+
+    Hermes renders the live partial in a single-line pill that CSS-truncates
+    the end, so once the hypothesis outgrows the pill the user would only
+    ever see the oldest words. Return just the newest ``words``, prefixed
+    with ``… `` when truncated so the omission is visible. ``words`` of 0 keeps
+    the whole hypothesis (the pre-tail behavior). Whitespace is normalized the
+    same way the rest of the plugin joins words.
+    """
+    if words <= 0:
+        return hypothesis
+    parts = hypothesis.split()
+    if len(parts) <= words:
+        return hypothesis
+    return "… " + " ".join(parts[-words:])
+
+
 class Transcript:
     def __init__(self, mode: PartialMode) -> None:
         self._mode: PartialMode = mode

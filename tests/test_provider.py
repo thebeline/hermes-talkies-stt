@@ -11,7 +11,7 @@ from hermes_cli.plugins import PluginManager, scan_directory
 from speech.transcription.streaming import streaming_available
 
 from plugin import TalkiesProvider
-from plugin.settings import TalkiesError
+from plugin.settings import TalkiesError, load_settings
 
 
 def test_profile_config_and_env_are_resolved_at_call_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -42,6 +42,37 @@ def test_connection_refused_fails_open_cleanly(tmp_path: Path, monkeypatch: pyte
         (tmp_path / "config.yaml").write_text(f"stt:\n  talkies:\n    url: ws://127.0.0.1:{port}\n", encoding="utf-8")
         with pytest.raises(TalkiesError, match="Could not connect to Talkies"):
             TalkiesProvider().open_stream_session()
+
+
+def _write_stt_config(tmp_path: Path, *, talkies: str) -> None:
+    (tmp_path / "config.yaml").write_text(f"stt:\n  talkies:\n    url: ws://127.0.0.1:9\n{talkies}", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "    partial_tail_words: true\n",      # booleans are rejected, not accepted as 1
+        "    partial_tail_words: false\n",
+        "    partial_tail_words: 12.0\n",       # floats are rejected
+        "    partial_tail_words: -1\n",        # below the floor
+        "    partial_tail_words: 1001\n",      # above the ceiling
+        "    partial_tail_words: twelve\n",    # non-numeric text
+    ],
+)
+def test_partial_tail_words_rejects_invalid_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    _write_stt_config(tmp_path, talkies=invalid)
+    with pytest.raises(TalkiesError, match="partial_tail_words"):
+        load_settings()
+
+
+@pytest.mark.parametrize(("yaml", "expected"), [("    partial_tail_words: 20\n", 20), ("", 12)])
+def test_partial_tail_words_accepts_valid_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yaml: str, expected: int) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    _write_stt_config(tmp_path, talkies=yaml)
+    assert load_settings().partial_tail_words == expected
 
 
 def test_real_hermes_loader_registers_streaming_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
