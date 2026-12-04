@@ -1,0 +1,77 @@
+from __future__ import annotations
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic, sleep
+
+import pytest
+from websockets.sync.server import ServerConnection, serve
+
+from plugin import TalkiesProvider
+
+
+def test_websocket_accepts_split_samples_and_waits_for_stats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Use a real socket to inspect the byte stream, not a stub ClientConnection.
+    sent_final = Event()
+    send_stats = Event()
+    frames: list[bytes] = []
+    received: dict[str, object] = {}
+
+    def talkies(ws: ServerConnection) -> None:
+        assert ws.request is not None
+        received["path"] = ws.request.path
+        received["authorized"] = ws.request.headers["Authorization"] == "Bearer dummy-local-test-token"
+        received["start"] = json.loads(ws.recv(timeout=3))
+        ws.send('{"type":"ready"}')
+        for frame in ws:
+            if isinstance(frame, str):
+                received["end"] = json.loads(frame)
+                ws.send('{"type":"final","text":"ONE TWO"}')
+                sent_final.set()
+                if send_stats.wait(3):
+                    ws.send('{"type":"stats","canceled":false}')
+                ws.close(code=1000)
+                return
+            frames.append(frame)
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    audio = bytes(range(256)) * 21
+    with serve(talkies, "127.0.0.1", 0) as server:
+        port = server.socket.getsockname()[1]
+        (tmp_path / "config.yaml").write_text(f"stt:\n  talkies:\n    url: ws://127.0.0.1:{port}/\n"
+                                             "    partial_mode: snapshot\n    tail_padding_ms: 10\n", encoding="utf-8")
+        listener = Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            session = TalkiesProvider().open_stream_session(language="en-GB")
+            session.push_audio(audio[:1])
+            session.push_audio(audio[1:3208])
+            session.push_audio(audio[3208:])
+            with ThreadPoolExecutor() as pool:
+                final = pool.submit(session.finalize)
+                try:
+                    assert sent_final.wait(3)
+                    deadline = monotonic() + 2
+                    while session.partial_transcript() != "ONE TWO" and monotonic() < deadline:
+                        sleep(0.01)
+                    assert session.partial_transcript() == "ONE TWO"
+                    assert not final.done(), "finalize must not return on final before stats"
+                finally:
+                    send_stats.set()
+                assert final.result(timeout=3)["transcript"] == "ONE TWO"
+            assert session.finalize() == {"success": True, "provider": "talkies", "transcript": "ONE TWO"}
+        finally:
+            server.shutdown()
+            listener.join(timeout=3)
+
+    assert frames and all(0 < len(frame) <= 3200 and len(frame) % 2 == 0 for frame in frames)
+    assert b"".join(frames) == audio + bytes(320)
+    assert received == {
+        "path": "/v1/audio/transcriptions/stream", "authorized": True,
+        "start": {"type": "start", "model": "nemotron-3.5-asr-0.6b", "encoding": "pcm_s16le", "sample_rate": 16000,
+                  "channels": 1, "language": "en-GB", "interim_results": True, "word_timestamps": False},
+        "end": {"type": "end"},
+    }

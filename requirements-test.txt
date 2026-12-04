@@ -1,0 +1,5 @@
+pytest>=8,<10
+httpx==0.28.1
+websockets==15.0.1
+ruamel.yaml==0.18.16
+python-dotenv==1.2.4

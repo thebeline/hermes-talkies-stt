@@ -1,0 +1,3 @@
+name: talkies-stt
+version: 0.1.0
+description: Live dictation and file transcription through a self-hosted Talkies server.

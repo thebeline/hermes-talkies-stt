@@ -1,0 +1,64 @@
+from __future__ import annotations
+
+import socket
+from pathlib import Path
+
+import pytest
+from agent.transcription_provider import TranscriptionProvider
+from agent.transcription_registry import get_provider
+from hermes_cli.config import load_config
+from hermes_cli.plugins import PluginManager, scan_directory
+from speech.transcription.streaming import streaming_available
+
+from plugin import TalkiesProvider
+from plugin.settings import TalkiesError
+
+
+def test_profile_config_and_env_are_resolved_at_call_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = TalkiesProvider()
+    assert isinstance(provider, TranscriptionProvider)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("TALKIES_TEST_PROFILE_TOKEN", raising=False)
+    (tmp_path / "config.yaml").write_text("stt:\n  talkies:\n    url: wss://example.test\n"
+                                         "    token_env: TALKIES_TEST_PROFILE_TOKEN\n"
+                                         "    model: sherpa-zipformer-en-int8-left-64\n", encoding="utf-8")
+    assert load_config()["stt"]["talkies"]["url"] == "wss://example.test"
+    assert not provider.is_available()
+    (tmp_path / ".env").write_text("TALKIES_TEST_PROFILE_TOKEN=dummy-local-test-token\n", encoding="utf-8")
+    assert provider.is_available()
+    assert provider.default_model() == "sherpa-zipformer-en-int8-left-64"
+    assert provider.transcribe(str(tmp_path / "no.wav")) == {
+        "success": False, "transcript": "", "provider": "talkies", "error": "Could not read the audio file",
+    }
+
+
+def test_connection_refused_fails_open_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    # Bind without listen: the port can't be stolen during the test, but connections are refused.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        (_, port) = sock.getsockname()
+        (tmp_path / "config.yaml").write_text(f"stt:\n  talkies:\n    url: ws://127.0.0.1:{port}\n", encoding="utf-8")
+        with pytest.raises(TalkiesError, match="Could not connect to Talkies"):
+            TalkiesProvider().open_stream_session()
+
+
+def test_real_hermes_loader_registers_streaming_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("plugins:\n  isolation: in_process\n"
+                                         "stt:\n  enabled: true\n  provider: talkies\n  streaming: true\n",
+                                         encoding="utf-8")
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "talkies-stt").symlink_to(Path(__file__).resolve().parents[1] / "plugin", target_is_directory=True)
+    manifests = scan_directory(plugins, "user")
+    assert [manifest.name for manifest in manifests] == ["talkies-stt"]
+    manager = PluginManager(owner_home=tmp_path)
+    try:
+        manager._load_plugin(manifests[0])
+        assert isinstance(get_provider("talkies"), TranscriptionProvider)
+        assert streaming_available()
+    finally:
+        manager.unload()
+    assert get_provider("talkies") is None
