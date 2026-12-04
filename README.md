@@ -70,6 +70,12 @@ With the final pass enabled, Hermes sends the entire take as a WAV to the config
 
 On the tested Speaches instance, the 6.625-second fixture took about 0.4–0.6 seconds warm; the 59.625-second repeated clip took about 1.7 seconds warm. The first 6.625-second request took 23.7 seconds, consistent with a cold load, so it would have fallen back on the default budget. On Speaches, `STT_MODEL_TTL=-1` keeps the STT model resident after its first load, at the cost of keeping its memory allocated. Speaches defaults to unloading after 300 idle seconds.[16]
 
+### Dictation pill: newest words (Desktop and Webapp)
+
+Hermes shows the live partial in a single-line pill that truncates at the end, so long dictation hides the words being spoken. `plugin/desktop/plugin.js` is the plugin's Desktop half: it injects one style that moves the truncation to the start of that pill, so the newest words stay visible at any pill width. Enable it in **Capabilities → Plugins** (Rescan, then turn on `talkies-stt`); a symlinked checkout is published as it stands. With it enabled, set `partial_tail_words: 0` so the full hypothesis reaches the pill and the CSS does the trimming.
+
+The pill has no dedicated hook, so the selector follows Hermes's current markup and may stop matching after a Hermes UI update; dictation keeps working, only the truncation side reverts. It is an English/LTR workaround. Remove it once Hermes fixes the pill upstream (for example NousResearch/hermes-agent#161932).
+
 ## Verify a live round trip
 
 1. Open Desktop or the Webapp connected to the configured gateway. In a browser, use HTTPS or a loopback origin so microphone permission is available.
