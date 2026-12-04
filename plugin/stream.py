@@ -6,6 +6,7 @@ import json
 import logging
 from _thread import LockType
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from socket import SHUT_RDWR
 from threading import Event, Lock, Thread, Timer
@@ -16,10 +17,10 @@ from agent.transcription_provider import TranscriptionStreamSession
 from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
+from .final_pass import SAMPLE_RATE, FinalPass, PassResult, TakeAudio, log_take
 from .settings import Settings, TalkiesError, failure, success
 from .transcript import Transcript, tail
 
-_SAMPLE_RATE = 16000
 _FRAME_BYTES = 3200  # 100 ms; under the Talkies default 64 KiB frame limit.
 _MAX_BACKLOG_BYTES = 2 * 1024 * 1024
 _OPEN_TIMEOUT = 8.0
@@ -78,7 +79,7 @@ def _open_wire(settings: Settings, language: str) -> ClientConnection:
     try:
         ws.send(json.dumps({
             "type": "start", "model": settings.model, "encoding": "pcm_s16le",
-            "sample_rate": _SAMPLE_RATE, "channels": 1, "language": language,
+            "sample_rate": SAMPLE_RATE, "channels": 1, "language": language,
             "interim_results": True, "word_timestamps": settings.mode == "delta",
         }))
         if _event(ws.recv(timeout=_OPEN_TIMEOUT))["type"] != "ready":
@@ -112,13 +113,16 @@ class TalkiesStreamSession(TranscriptionStreamSession):
 
     def __init__(self, settings: Settings, language: str) -> None:
         self._lock: LockType = Lock()
+        self._finalize_lock: LockType = Lock()
+        self._final_result: dict[str, Any] | None = None
+        self._take: TakeAudio = TakeAudio(settings.final_pass)
         self._done: Event = Event()
         self._audio: deque[bytes] = deque()
         self._queued_bytes: int = 0
         self._carry: bytes = b""
         self._last_audio: float = monotonic()
         self._idle: float = settings.idle_timeout_s
-        self._padding: int = settings.tail_padding_ms * (_SAMPLE_RATE * 2 // 1000)
+        self._padding: int = settings.tail_padding_ms * (SAMPLE_RATE * 2 // 1000)
         self._tail_words: int = settings.partial_tail_words
         self._deadline: float | None = None
         self._stop_error: str | None = None
@@ -130,7 +134,15 @@ class TalkiesStreamSession(TranscriptionStreamSession):
         try:
             ws = _open_wire(settings, language)
         except InvalidStatus:
+            self._last_audio = monotonic()
             self._complete(failure(_AUTH_ERROR))
+            return
+        except TalkiesError as exc:
+            if settings.final_pass is None:
+                raise
+            # An enabled whole-take pass still has a chance without a live wire.
+            self._last_audio = monotonic()
+            self._complete(failure(str(exc)))
             return
         self._ws = ws
         self._last_audio = monotonic()
@@ -145,32 +157,50 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             _abort_socket(ws)
             raise
 
+    def _idle_deadline(self) -> float:
+        # The wire worker gets a brief grace period to send cancel and close.
+        return self._last_audio + self._idle + (0 if self._done.is_set() else _CLOSE_TIMEOUT * 2)
+
     def _arm_watchdog(self) -> None:
-        # Normal idle cancellation is handled by the worker. This is a hard stop
-        # only if TCP backpressure prevents that worker from sending cancel/close.
-        remaining = self._last_audio + self._idle + _CLOSE_TIMEOUT * 2 - monotonic()
-        watchdog = Timer(max(0, min(remaining, 30)), self._force_idle_cleanup)
+        remaining = self._idle_deadline() - monotonic()
+        self._start_watchdog(min(remaining, 30), self._force_idle_cleanup)
+
+    def _start_watchdog(self, remaining: float, callback: Callable[[], None]) -> None:
+        watchdog = Timer(max(0, remaining), callback)
         watchdog.daemon = True
         self._watchdog = watchdog
         watchdog.start()
 
+    def _abandon_audio(self) -> None:
+        self._take.abandon()
+        log_take(self._take.size, PassResult("fallback:abandoned"), stop_to_text_s=0.0)
+
     def _force_idle_cleanup(self) -> None:
         with self._lock:
-            if self._done.is_set() or self._deadline is not None or self._ws is None:
+            if self._deadline is not None or self._take.abandoned:
                 return
-            if monotonic() < self._last_audio + self._idle + _CLOSE_TIMEOUT * 2:
+            if self._done.is_set() and not self._take.can_collect:
+                return
+            if monotonic() < self._idle_deadline():
                 self._arm_watchdog()
                 return
-            self._stop_error = _IDLE_ERROR
-            _abort_socket(self._ws)
+            self._abandon_audio()
+            if not self._done.is_set() and self._ws is not None:
+                self._stop_error = _IDLE_ERROR
+                _abort_socket(self._ws)
 
     def push_audio(self, chunk: bytes) -> None:
         if not chunk:
             return
         with self._lock:
-            if self._done.is_set() or self._deadline is not None or self._stop_error is not None:
+            if self._deadline is not None or self._take.abandoned:
+                return
+            if self._done.is_set() and not self._take.can_collect:
                 return
             self._last_audio = monotonic()
+            self._take.append(chunk)
+            if self._done.is_set() or self._stop_error is not None:
+                return
             if self._queued_bytes + len(chunk) + len(self._carry) > _MAX_BACKLOG_BYTES:
                 self._stop_error = "Talkies could not keep up with incoming audio"
                 return
@@ -186,25 +216,66 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             return tail(self._partial, self._tail_words)
 
     def finalize(self) -> dict[str, Any]:
+        with self._finalize_lock:
+            if self._final_result is None:
+                self._final_result = self._finalize_once()
+            return dict(self._final_result)
+
+    def _finalize_once(self) -> dict[str, Any]:
+        started = monotonic()
+        deadline = started + _FINALIZE_TIMEOUT
         with self._lock:
-            if self._deadline is None:
-                self._deadline = monotonic() + _FINALIZE_TIMEOUT
-            deadline = self._deadline
-        if not self._done.wait(max(0, deadline - monotonic())):
+            self._deadline = deadline
+            if self._watchdog is not None:
+                self._watchdog.cancel()
+            # Set the wire's end signal and launch the HTTP request in the same
+            # transition. Neither waits for a result from the other.
+            attempt = self._take.start(started, deadline)
+        result = attempt.wait() if isinstance(attempt, FinalPass) else attempt
+        if result.text:
+            self._bound_remaining_wire(deadline)
+            final = success(result.text)
+        else:
+            final = self._wait_for_live(deadline)
+        if not self._take.abandoned:
+            log_take(self._take.size, result, stop_to_text_s=monotonic() - started)
+        return final
+
+    def _bound_remaining_wire(self, deadline: float) -> None:
+        # The preferred text is ready. Let the live worker finish its normal
+        # end/stats exchange, but still interrupt a blocked send at the deadline.
+        try:
+            with self._lock:
+                if not self._done.is_set():
+                    self._start_watchdog(deadline - monotonic(), self._expire_wire)
+        except RuntimeError:
+            self._wait_for_live(deadline)
+
+    def _expire_wire(self) -> None:
+        if not self._done.is_set():
             if self._ws is not None:
                 _abort_socket(self._ws)
             self._complete(failure(_FINALIZE_ERROR))
+
+    def _wait_for_live(self, deadline: float) -> dict[str, Any]:
+        if not self._done.wait(max(0, deadline - monotonic())):
+            self._expire_wire()
         with self._lock:
-            return dict(self._result)
+            return self._result
 
     def _complete(self, result: dict[str, Any]) -> None:
         with self._lock:
             if not self._done.is_set():
-                if self._watchdog is not None:
-                    self._watchdog.cancel()
                 self._audio.clear()
                 self._result = result
                 self._done.set()
+                if self._deadline is None and self._take.can_collect:
+                    # A broken live wire shouldn't lose the take. The idle
+                    # watchdog still releases it if Hermes abandons the session.
+                    if self._watchdog is None:
+                        self._arm_watchdog()
+                elif self._watchdog is not None:
+                    self._watchdog.cancel()
 
     def _next_frame(self) -> tuple[bytes | None, bool]:
         with self._lock:
@@ -212,6 +283,8 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             if self._stop_error:
                 raise TalkiesError(self._stop_error)
             if self._deadline is None and now - self._last_audio >= self._idle:
+                self._abandon_audio()
+                self._stop_error = _IDLE_ERROR
                 raise TalkiesError(_IDLE_ERROR)
             if self._deadline is not None and now >= self._deadline:
                 raise TalkiesError(_FINALIZE_ERROR)

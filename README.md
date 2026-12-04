@@ -34,6 +34,12 @@ stt:
     idle_timeout_s: 25
     partial_mode: auto
     partial_tail_words: 12
+    final_pass:
+      enabled: true  # Optional; omit this block to keep Talkies-only dictation.
+      url: https://speaches.example.com
+      model: istupakov/parakeet-tdt-0.6b-v2-onnx
+      timeout_s: 6
+      # token_env: SPEACHES_STT_TOKEN  # Omit for unauthenticated Speaches.
 ```
 
 Put the Talkies bearer token in the same profile's `$HERMES_HOME/.env` as `TALKIES_STT_TOKEN=<your token>`, or supply it to the gateway process environment. Do not put the token in `config.yaml` or the URL. The provider reads `stt.talkies` through Hermes's `load_config()` and resolves `token_env` through its profile-aware `get_env_value()` at call time.[1][2]
@@ -52,6 +58,17 @@ Use `plugins.isolation: in_process` for this profile: the live adapter calls a P
 | `partial_mode` | `auto` (default) maps Nemotron to `delta` and Sherpa to `snapshot`; other models default to `snapshot`. Override with `snapshot` or `delta` as appropriate for your server. |
 | `partial_tail_words` | Defaults to `12` (range 0–1000). Hermes renders the live partial in a single-line pill that truncates from the front, so the newest words are hidden once the hypothesis outgrows it. The plugin returns only the last N whole words of the hypothesis, prefixed `… ` when truncated. Set `0` to return the full hypothesis (pre-tail behavior). `finalize()` always returns the full transcript regardless of this setting. |
 | `language` | Optional Hermes language hint; the plugin sends `en` if Hermes does not supply one. Vocabulary prompts are not supported by the Talkies streaming wire, and Talkies ignores the optional REST prompt.[1][7] |
+| `final_pass.enabled` | Defaults to `false`. When `true`, send the whole recorded take to Speaches at Stop. The dictation pill still shows Talkies partials. Voice messages and other file transcription are unchanged. |
+| `final_pass.url` | Required when enabled. The Speaches `https://` origin, without a path, query, fragment, or credentials. The plugin appends `/v1/audio/transcriptions`. |
+| `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. The model must be available on Speaches. |
+| `final_pass.token_env` | Optional environment variable name. Put the bearer token in the profile's `.env` or gateway environment. Omit this setting to send no `Authorization` header. |
+| `final_pass.timeout_s` | Positive number, defaults to `6` seconds. The request starts alongside the Talkies flush and cannot extend the plugin's 18-second overall finalize budget. |
+
+### Final pass latency
+
+With the final pass enabled, Hermes sends the entire take as a WAV to the configured Speaches server. A non-empty response received within budget replaces the live text at Stop, even if Talkies failed. A timeout, error, empty response, or take over the 20 MiB PCM buffer limit falls back to Talkies. Empty or abandoned takes aren't sent. The gateway's `Talkies final pass` INFO line reports audio length, pass duration, stop-to-text time, and outcome without transcript text or credentials.
+
+On the tested Speaches instance, the 6.625-second fixture took about 0.4–0.6 seconds warm; the 59.625-second repeated clip took about 1.7 seconds warm. The first 6.625-second request took 23.7 seconds, consistent with a cold load, so it would have fallen back on the default budget. On Speaches, `STT_MODEL_TTL=-1` keeps the STT model resident after its first load, at the cost of keeping its memory allocated. Speaches defaults to unloading after 300 idle seconds.[16]
 
 ## Verify a live round trip
 
@@ -85,6 +102,14 @@ docker run --rm --name talkies-stt-test -p 127.0.0.1:28865:8000 \
 In the test shell, set `TALKIES_STT_TOKEN` to that same secret without printing it. After `/healthz` reports the enabled model, run `python -m pytest -q -m integration -ra` with the venv and `PYTHONPATH` above. `TALKIES_TEST_URL` defaults to `ws://127.0.0.1:28865`. The integration suite skips when the server isn't listening; a running server with the wrong model, no auth, or missing credentials fails the tests. The tests cover paced growing partials, the padding/no-padding last-word comparison, a pause and resumed speech, idle slot release, authentication failure, and REST file upload. The fast tier covers server-down open, real Hermes plugin registration, byte and control frames over loopback, and both assembly modes.
 
 The bundled `tests/fixtures/speech.wav` is LibriSpeech `test-clean` utterance `1089-134686-0002`, from Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur's LibriSpeech corpus (CC BY 4.0). It was converted from FLAC to mono 16 kHz PCM16 WAV; the decoded PCM was compared byte-for-byte with the official release. `TALKIES_TEST_WAV` can point at another copy of this same utterance.[11]
+
+To check the final pass against a real Speaches server, use the same venv and `PYTHONPATH`. Set `SPEACHES_TEST_TOKEN` in the environment only if the server requires a bearer token:
+
+```sh
+SPEACHES_TEST_URL=https://speaches.example.com python -m pytest -q -s tests/test_speaches_integration.py
+```
+
+The test checks `/v1/models` before sending audio, verifies casing and punctuation on the original fixture, and prints request timings for the first request, an immediate repeat, and a roughly 60-second repeat of the fixture.
 
 ### Troubleshooting
 
@@ -124,3 +149,4 @@ The bundled `tests/fixtures/speech.wav` is LibriSpeech `test-clean` utterance `1
 [13] https://github.com/NousResearch/hermes-agent/blob/aadbd976/agent/transcription_provider.py
 [14] https://github.com/NousResearch/hermes-agent/blob/aadbd976/hermes_cli/plugins_discovery.py
 [15] https://github.com/psyb0t/docker-talkies/blob/v0.18.0/src/talkies/models/parakeet_cpp.py
+[16] https://speaches.ai/configuration/#speaches.config.Config.stt_model_ttl

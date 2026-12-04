@@ -75,6 +75,66 @@ def test_partial_tail_words_accepts_valid_values(tmp_path: Path, monkeypatch: py
     assert load_settings().partial_tail_words == expected
 
 
+@pytest.mark.parametrize(
+    ("yaml", "field"),
+    [
+        ("    final_pass: []\n", "final_pass"),
+        ("      enabled: 'true'\n", "enabled"),
+        ("      enabled: true\n", "url"),
+        ("      url: http://example.test\n", "url"),
+        ("      url: https://example.test/v1\n", "url"),
+        ("      url: https://dummy-secret@example.test\n", "url"),
+        ("      url: https://example.test?dummy-secret\n", "url"),
+        ("      url: https://example.test:abc\n", "url"),
+        ("      model: 42\n", "model"),
+        ("      token_env: dummy-secret\n", "token_env"),
+        ("      token_env: MISSING_FINAL_PASS_TOKEN\n", "token_env"),
+        ("      timeout_s: true\n", "timeout_s"),
+        ("      timeout_s: 0\n", "timeout_s"),
+        ("      timeout_s: -2\n", "timeout_s"),
+        ("      timeout_s: .inf\n", "timeout_s"),
+        ("      timeout_s: '6'\n", "timeout_s"),
+    ],
+)
+def test_final_pass_rejects_invalid_config_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yaml: str, field: str,
+) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    monkeypatch.delenv("MISSING_FINAL_PASS_TOKEN", raising=False)
+    if yaml.startswith("      "):
+        yaml = "    final_pass:\n" + yaml
+        if field not in ("url", "enabled"):
+            yaml += "      enabled: true\n      url: https://example.test\n"
+    _write_stt_config(tmp_path, talkies=yaml)
+    path = "stt.talkies.final_pass" + (f".{field}" if field != "final_pass" else "")
+    with pytest.raises(TalkiesError, match=path) as rejected:
+        load_settings()
+    assert "dummy-secret" not in str(rejected.value)
+
+
+def test_final_pass_opt_in_and_default_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    _write_stt_config(tmp_path, talkies="    final_pass:\n      url: https://example.test\n")
+    assert load_settings().final_pass is None
+    _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://example.test/\n")
+    final_pass = load_settings().final_pass
+    assert final_pass is not None
+    assert final_pass.url == "https://example.test/v1/audio/transcriptions"
+    assert final_pass.model == "istupakov/parakeet-tdt-0.6b-v2-onnx"
+    assert final_pass.timeout_s == 6
+    assert final_pass.auth_headers == {}
+    (tmp_path / ".env").write_text("TEST_SPEACHES_TOKEN=dummy-speaches-token\n", encoding="utf-8")
+    _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://example.test\n"
+                                      "      token_env: TEST_SPEACHES_TOKEN\n      timeout_s: 1.25\n")
+    final_pass = load_settings().final_pass
+    assert final_pass is not None
+    assert final_pass.timeout_s == 1.25
+    assert final_pass.auth_headers == {"Authorization": "Bearer dummy-speaches-token"}
+    assert "dummy-speaches-token" not in repr(final_pass)
+
+
 def test_real_hermes_loader_registers_streaming_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("plugins:\n  isolation: in_process\n"
