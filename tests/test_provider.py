@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import socket
 from pathlib import Path
 
@@ -32,9 +33,12 @@ def test_profile_config_and_env_are_resolved_at_call_time(tmp_path: Path, monkey
     }
 
 
-def test_connection_refused_fails_open_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_connection_refused_fails_open_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    caplog.set_level("INFO", logger="plugin.stream")
     # Bind without listen: the port can't be stolen during the test, but connections are refused.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -42,6 +46,10 @@ def test_connection_refused_fails_open_cleanly(tmp_path: Path, monkeypatch: pyte
         (tmp_path / "config.yaml").write_text(f"stt:\n  talkies:\n    url: ws://127.0.0.1:{port}\n", encoding="utf-8")
         with pytest.raises(TalkiesError, match="Could not connect to Talkies"):
             TalkiesProvider().open_stream_session()
+
+    (message,) = (record.getMessage() for record in caplog.records if record.name == "plugin.stream")
+    assert re.fullmatch(r"Talkies live take open_s=\d+\.\d{3} first_partial_s=none partial_count=0 "
+                        r"outcome=connect_failed reason_class=TalkiesError", message)
 
 
 def _write_stt_config(tmp_path: Path, *, talkies: str) -> None:

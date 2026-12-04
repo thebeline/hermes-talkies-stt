@@ -21,7 +21,7 @@ from .settings import (
     load_settings,
     success,
 )
-from .stream import TalkiesStreamSession
+from .stream import TalkiesStreamSession, log_live_open_failure
 from .transcript import normalize
 
 if TYPE_CHECKING:
@@ -53,11 +53,17 @@ class TalkiesProvider(TranscriptionProvider):
         self, *, language: str | None = None, prompt: str | None = None,
     ) -> TranscriptionStreamSession:
         # Talkies's streaming protocol does not accept a vocabulary prompt.
+        settings = None
         try:
-            return TalkiesStreamSession(load_settings(), language or "en")
-        except TalkiesError:
+            settings = load_settings()
+            return TalkiesStreamSession(settings, language or "en")
+        except TalkiesError as exc:
+            # Session construction already logs expected wire-open failures.
+            if settings is None:
+                log_live_open_failure(exc, outcome="config_error")
             raise
-        except (OSError, ValueError, RuntimeError, TypeError):
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            log_live_open_failure(exc, outcome="config_error" if settings is None else "open_failed")
             raise TalkiesError("Could not open the Talkies stream; check the provider configuration") from None
 
     def transcribe(

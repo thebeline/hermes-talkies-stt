@@ -38,6 +38,26 @@ _SAFE_SERVER_ERRORS: dict[str, str] = {
     "idle_timeout": "Talkies closed the stream after an idle timeout",
     "duration_limit": "The Talkies stream reached its duration limit",
 }
+_LIVE_ERROR_OUTCOMES = {
+    _IDLE_ERROR: "idle_timeout",
+    _SAFE_SERVER_ERRORS["idle_timeout"]: "idle_timeout",
+    _FINALIZE_ERROR: "finalize_timeout",
+}
+_LOG = logging.getLogger(__name__)
+
+
+def _log_live_take(
+    open_s: float | None, first_partial_s: float | None, partial_count: int,
+    outcome: str, *, reason_class: str | None = None,
+) -> None:
+    _LOG.info("Talkies live take open_s=%s first_partial_s=%s partial_count=%d outcome=%s%s",
+              "none" if open_s is None else f"{open_s:.3f}",
+              "none" if first_partial_s is None else f"{first_partial_s:.3f}",
+              partial_count, outcome, f" reason_class={reason_class}" if reason_class else "")
+
+
+def log_live_open_failure(error: Exception, *, outcome: str, open_s: float | None = None) -> None:
+    _log_live_take(open_s, None, 0, outcome, reason_class=type(error).__name__)
 
 
 def _drop_wire_record(record: logging.LogRecord) -> bool:
@@ -131,21 +151,29 @@ class TalkiesStreamSession(TranscriptionStreamSession):
         self._watchdog: Timer | None = None
         self._worker: Thread | None = None
         self._ws: ClientConnection | None = None
+        self._open_s: float | None = None
+        self._first_partial_s: float | None = None
+        self._partial_count: int = 0
+        opening = monotonic()
         try:
             ws = _open_wire(settings, language)
-        except InvalidStatus:
+        except InvalidStatus as exc:
             self._last_audio = monotonic()
+            log_live_open_failure(exc, outcome="auth", open_s=self._last_audio - opening)
             self._complete(failure(_AUTH_ERROR))
             return
         except TalkiesError as exc:
+            self._last_audio = monotonic()
+            log_live_open_failure(exc, outcome="connect_failed", open_s=self._last_audio - opening)
             if settings.final_pass is None:
                 raise
             # An enabled whole-take pass still has a chance without a live wire.
-            self._last_audio = monotonic()
             self._complete(failure(str(exc)))
             return
+        self._opened_at: float = monotonic()
+        self._open_s = self._opened_at - opening
         self._ws = ws
-        self._last_audio = monotonic()
+        self._last_audio = self._opened_at
         self._worker = Thread(target=self._run, args=(ws, Transcript(settings.mode)),
                               name="talkies-stt-stream", daemon=True)
         try:
@@ -268,6 +296,10 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             if not self._done.is_set():
                 self._audio.clear()
                 self._result = result
+                # Failed opens are reported at the attempt, including HTTP fallback.
+                if self._open_s is not None:
+                    outcome = "ok" if result["success"] else _LIVE_ERROR_OUTCOMES.get(result["error"], "server_error")
+                    _log_live_take(self._open_s, self._first_partial_s, self._partial_count, outcome)
                 self._done.set()
                 if self._deadline is None and self._take.can_collect:
                     # A broken live wire shouldn't lose the take. The idle
@@ -347,4 +379,8 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             if kind in ("partial", "endpoint", "final"):
                 transcript.apply(event)
                 with self._lock:
-                    self._partial = transcript.text
+                    self._partial = transcript.hypothesis
+                    if kind == "partial":
+                        self._partial_count += 1
+                        if self._first_partial_s is None and self._partial:
+                            self._first_partial_s = monotonic() - self._opened_at

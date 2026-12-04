@@ -48,6 +48,8 @@ def test_whole_hypothesis_across_revisions_and_segments(
             message["words"] = [{"word": word, "start": 0.0, "end": 0.1, "confidence": 0.9} for word in words]
         transcript.apply(message)
         assert transcript.text == expected
+        if mode == "snapshot" or words is None:
+            assert transcript.hypothesis == expected
 
 
 @pytest.mark.parametrize(
@@ -77,10 +79,28 @@ def test_empty_final_after_endpoint_keeps_the_committed_text() -> None:
     assert transcript.text == "FIRST UTTERANCE"
 
 
-def test_recorded_nemotron_partials_render_complete_words() -> None:
+def test_recorded_nemotron_partials_include_the_pending_word() -> None:
     recording = Path(__file__).with_name("fixtures") / "nemotron-partials.json"
-    expected = ["", "After", "After", "After early"]
+    expected = [("", "After"), ("After", "After ear"), ("After", "After early"),
+                ("After early", "After early nightfall")]
     transcript = Transcript("delta")
-    for event, whole_text in zip(json.loads(recording.read_text(encoding="utf-8")), expected, strict=True):
+    for event, (complete, preview) in zip(json.loads(recording.read_text(encoding="utf-8")), expected, strict=True):
         transcript.apply(event)
-        assert transcript.text == whole_text
+        assert transcript.text == complete
+        assert transcript.hypothesis == preview
+
+    # A terminal event with no new words must not promote preview-only text.
+    transcript.apply({"type": "final", "text": "!", "words": []})
+    assert transcript.text == transcript.hypothesis == "After early"
+
+
+def test_delta_preview_requires_a_matching_word_prefix_and_resets_at_endpoint() -> None:
+    transcript = Transcript("delta")
+    transcript.apply({"type": "partial", "text": "aFTER ear", "words": [{"word": "After"}]})
+    assert transcript.hypothesis == "After ear"
+    transcript.apply({"type": "partial", "text": "ly nightfall", "words": [{"word": "early,"}]})
+    assert transcript.hypothesis == "After early,"
+    transcript.apply({"type": "endpoint", "text": "", "words": []})
+    transcript.apply({"type": "partial", "text": "then", "words": []})
+    assert transcript.hypothesis == "After early, then"
+    assert transcript.text == "After early,"

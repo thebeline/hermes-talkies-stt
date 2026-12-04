@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread
@@ -80,3 +81,45 @@ def test_websocket_accepts_split_samples_and_waits_for_stats(tmp_path: Path, mon
                   "channels": 1, "language": "en-GB", "interim_results": True, "word_timestamps": False},
         "end": {"type": "end"},
     }
+
+
+def test_delta_preview_shows_pending_text_before_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def talkies(ws: ServerConnection) -> None:
+        ws.recv(timeout=3)
+        ws.send('{"type":"ready"}')
+        ws.recv(timeout=3)  # Audio frame.
+        ws.send('{"type":"partial","text":"Finish in","words":[{"word":"Finish"}]}')
+        assert json.loads(ws.recv(timeout=3)) == {"type": "end"}
+        ws.send('{"type":"final","text":"g","words":[]}')
+        ws.send('{"type":"stats","canceled":false}')
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    caplog.set_level("INFO", logger="plugin.stream")
+    with serve(talkies, "127.0.0.1", 0) as server:
+        port = server.socket.getsockname()[1]
+        (tmp_path / "config.yaml").write_text(f"stt:\n  talkies:\n    url: ws://127.0.0.1:{port}/\n"
+                                             "    partial_mode: delta\n    tail_padding_ms: 0\n", encoding="utf-8")
+        listener = Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            session = TalkiesProvider().open_stream_session(language="en")
+            session.push_audio(bytes(3200))
+            try:
+                deadline = monotonic() + 2
+                while session.partial_transcript() != "Finish in" and monotonic() < deadline:
+                    sleep(0.01)
+                assert session.partial_transcript() == "Finish in"
+            finally:
+                final = session.finalize()
+            assert final == {"success": True, "provider": "talkies", "transcript": "Finish"}
+            assert session.finalize() == final
+        finally:
+            server.shutdown()
+            listener.join(timeout=3)
+
+    (message,) = (record.getMessage() for record in caplog.records if record.name == "plugin.stream")
+    assert re.fullmatch(r"Talkies live take open_s=\d+\.\d{3} first_partial_s=\d+\.\d{3} "
+                        r"partial_count=1 outcome=ok", message)

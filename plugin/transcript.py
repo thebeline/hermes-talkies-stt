@@ -32,10 +32,26 @@ class Transcript:
         self._mode: PartialMode = mode
         self._committed: list[str] = []
         self._current: str = ""
+        self._fragments: str = ""
 
     @property
     def text(self) -> str:
         return " ".join(part for part in (*self._committed, self._current) if part)
+
+    @property
+    def hypothesis(self) -> str:
+        """The live preview, including any unconfirmed delta text."""
+        text = self.text
+        if self._fragments:
+            complete = "".join(self._current.split())
+            # Compare the original prefix before folding case, so the offset
+            # into the displayed text is unaffected. Leave punctuation exact.
+            prefix = self._fragments[:len(complete)]
+            if prefix.casefold() == complete.casefold():
+                pending = self._fragments[len(prefix):]
+                if pending:
+                    return f"{text} {pending}" if text else pending
+        return text
 
     def apply(self, event: dict[str, object]) -> None:
         kind = event.get("type")
@@ -46,10 +62,12 @@ class Transcript:
         if self._mode == "snapshot":
             self._current = text
         else:
+            if kind == "partial":
+                # Talkies strips spaces even when a delta begins mid-word.
+                # Keep fragments only for display; word records drive assembly.
+                self._fragments += text.replace(" ", "")
             words = event.get("words")
             if isinstance(words, list):
-                # Talkies strips spaces from text deltas, even when they begin in the
-                # middle of a word. Prefer complete words; an empty list adds nothing.
                 text = " ".join(_word_text(word) for word in words).strip()
                 text = normalize(text)
             # A compatible text-only delta server may omit the words field entirely.
@@ -59,6 +77,7 @@ class Transcript:
             if self._current:
                 self._committed.append(self._current)
             self._current = ""
+            self._fragments = ""
 
 
 def _word_text(record: object) -> str:
