@@ -72,9 +72,11 @@ On the tested Speaches instance, the 6.625-second fixture took about 0.4–0.6 s
 
 ### Dictation pill: newest words (Desktop and Webapp)
 
-Hermes shows the live partial in a single-line pill that truncates at the end, so long dictation hides the words being spoken. `plugin/desktop/plugin.js` is the plugin's Desktop half: it injects one style that moves the truncation to the start of that pill, so the newest words stay visible at any pill width. Enable it in **Capabilities → Plugins** (Rescan, then turn on `talkies-stt`); a symlinked checkout is published as it stands. With it enabled, set `partial_tail_words: 0` so the full hypothesis reaches the pill and the CSS does the trimming.
+On Hermes **1.0.0**, the Portal composer receives the live transcript but renders only a waveform. Enable `talkies-stt` in **Capabilities → Plugins** (Rescan / Reload desktop plugins after updating the checkout). While recording, the Desktop/Webapp half now shows the latest 12 words in place of the waveform. An empty partial restores the waveform; Stop still shows the native spinner and inserts the full final transcript.
 
-The pill has no dedicated hook, so the selector follows Hermes's current markup and may stop matching after a Hermes UI update; dictation keeps working, only the truncation side reverts. It is an English/LTR workaround. Remove it once Hermes fixes the pill upstream (for example NousResearch/hermes-agent#161932).
+The SDK has a `composer.bottom` slot beside the Portal strip, but no dictation-state subscription or strip override. The patch reads **that composer's** committed `activity.partial` through React DOM’s private host-props key; it never intercepts sockets, persists speech, or rewrites a bundle. If the markup or props no longer match, the waveform remains. `PORTAL_PREVIEW_VERSIONS` in `plugin/desktop/plugin.js` is an exact allowlist: check a new renderer with the browser test below before adding its version. The renderer console reports skipped versions at INFO. `?shell=classic` remains a fallback.
+
+**Classic:** The original style moves truncation to the start of the existing pill so the newest words stay visible. With it enabled, set `partial_tail_words: 0` if you want the full hypothesis to reach Classic and let CSS do the trimming. This English/LTR style follows Hermes's markup; a selector mismatch reverts the truncation side without affecting dictation.
 
 ## Verify a live round trip
 
@@ -92,6 +94,15 @@ python -m venv .venv
 python -m pip install -r requirements-test.txt
 export PYTHONPATH=/absolute/path/to/hermes-agent
 python -m pytest -q -m 'not integration'
+```
+
+To exercise the actual Hermes 1.0.0 Webapp bundle, run the following in that venv. The test loads the plugin through the browser's normal loader and drives the real recorder with a fake mic and synthetic partial/final WebSocket frames. It does not contact a gateway or require credentials.
+
+```sh
+python -m pip install playwright==1.65.3
+python -m playwright install chromium --only-shell
+HERMES_WEBAPP_DIST=/absolute/path/to/hermes-agent/apps/desktop/dist-webapp \
+  python -m pytest -q tests/test_portal_preview.py
 ```
 
 For integration tests, run an authenticated disposable Talkies v0.18.0 CPU server with the Sherpa model and a **single** stream slot. For example, with `TALKIES_AUTH_TOKEN` already exported from your local secret store:
