@@ -109,11 +109,25 @@ def test_dictation_preview(version: str, shell: str) -> None:
             return
         expect(strip.get_by_text("first partial", exact=True)).to_be_visible()
         expect(waveform).to_be_hidden()
+        old = " ".join(f"old{i}" for i in range(80))
         tail = "three four five six seven eight nine ten eleven twelve <b>last</b> words"
-        ws.send(json.dumps({"type": "partial", "text": "one two " + tail}))
-        expect(strip).to_contain_text(tail)
-        expect(strip).not_to_contain_text("one two")
+        ws.send(json.dumps({"type": "partial", "text": old + " " + tail}))
+        lane = strip.locator(".talkies-portal-partial")
+        expect(lane).to_have_text(old + " " + tail)
         expect(strip.locator("b")).to_have_count(0)
+        # The lane is full width and clips on the LEFT: the oldest word starts
+        # outside the lane, the newest word ends inside it.
+        edges = lane.evaluate("""el => {
+            const box = el.getBoundingClientRect(), text = el.firstChild.data
+            const word = w => { const r = document.createRange(), i = text.indexOf(w)
+                r.setStart(el.firstChild, i); r.setEnd(el.firstChild, i + w.length)
+                return r.getBoundingClientRect() }
+            return {overflow: el.scrollWidth > el.clientWidth, laneLeft: box.left, laneRight: box.right,
+                    oldestLeft: word('old0 ').left, newestRight: word('words').right}
+        }""")
+        assert edges["overflow"], edges
+        assert edges["oldestLeft"] < edges["laneLeft"], edges
+        assert edges["newestRight"] <= edges["laneRight"] + 1, edges
         ws.send(json.dumps({"type": "partial", "text": ""}))
         expect(waveform).to_be_visible()
         ws.send(json.dumps({"type": "partial", "text": "before stop"}))

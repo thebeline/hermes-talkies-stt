@@ -72,7 +72,7 @@ On the tested Speaches instance, the 6.625-second fixture took about 0.4–0.6 s
 
 ### Dictation pill: newest words (Desktop and Webapp)
 
-On Hermes **1.0.0**, the Portal composer receives the live transcript but renders only a waveform. Enable `talkies-stt` in **Capabilities → Plugins** (Rescan / Reload desktop plugins after updating the checkout). While recording, the Desktop/Webapp half now shows the latest 12 words in place of the waveform. An empty partial restores the waveform; Stop still shows the native spinner and inserts the full final transcript.
+On Hermes **1.0.0**, the Portal composer receives the live transcript but renders only a waveform. Enable `talkies-stt` in **Capabilities → Plugins** (Rescan / Reload desktop plugins after updating the checkout). While recording, the Desktop/Webapp half now shows the full live hypothesis in place of the waveform, filling the lane and clipping the oldest words behind an ellipsis on the left so the newest words stay visible (keep `partial_tail_words: 0` so the full hypothesis arrives). An empty partial restores the waveform; Stop still shows the native spinner and inserts the full final transcript.
 
 The SDK has a `composer.bottom` slot beside the Portal strip, but no dictation-state subscription or strip override. The patch reads **that composer's** committed `activity.partial` through React DOM’s private host-props key; it never intercepts sockets, persists speech, or rewrites a bundle. If the markup or props no longer match, the waveform remains. `PORTAL_PREVIEW_VERSIONS` in `plugin/desktop/plugin.js` is an exact allowlist: check a new renderer with the browser test below before adding its version. The renderer console reports skipped versions at INFO. `?shell=classic` remains a fallback.
 

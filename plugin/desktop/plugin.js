@@ -68,8 +68,9 @@ function mountPortalPreview(body) {
       span.textContent = ''
       return
     }
-    const words = partial.split(/\s+/)
-    const text = words.length > 12 ? '… ' + words.slice(-12).join(' ') : partial
+    // Full hypothesis; the rtl + ellipsis style clips the oldest words on the
+    // left so the lane fills and the newest words stay visible at any width.
+    const text = partial
     if (span.textContent !== text) span.textContent = text
     if (waveform.previousElementSibling !== span) waveform.before(span)
   }
