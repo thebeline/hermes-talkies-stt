@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from hermes_cli.config import get_env_value, load_config
+from agent.secret_scope import get_secret
+from hermes_cli.config import load_config
 
 PROVIDER = "talkies"
 DEFAULT_MODEL = "nemotron-3.5-asr-0.6b"
@@ -104,7 +105,7 @@ def _check_token_env(env: str, prefix: str) -> None:
 
 
 def _bearer(env: str, error: str) -> str:
-    token = (get_env_value(env) or "").strip()
+    token = (get_secret(env) or "").strip()
     if not token or not all(33 <= ord(character) <= 126 for character in token):
         raise TalkiesError(error)
     return token

@@ -5,6 +5,13 @@ import socket
 from pathlib import Path
 
 import pytest
+from agent.secret_scope import (
+    load_env_file,
+    reset_multiplex_context,
+    reset_secret_scope,
+    set_multiplex_context,
+    set_secret_scope,
+)
 from agent.transcription_provider import TranscriptionProvider
 from agent.transcription_registry import get_provider
 from hermes_cli.config import load_config
@@ -25,12 +32,30 @@ def test_profile_config_and_env_are_resolved_at_call_time(tmp_path: Path, monkey
                                          "    model: sherpa-zipformer-en-int8-left-64\n", encoding="utf-8")
     assert load_config()["stt"]["talkies"]["url"] == "wss://example.test"
     assert not provider.is_available()
-    (tmp_path / ".env").write_text("TALKIES_TEST_PROFILE_TOKEN=dummy-local-test-token\n", encoding="utf-8")
-    assert provider.is_available()
-    assert provider.default_model() == "sherpa-zipformer-en-int8-left-64"
-    assert provider.transcribe(str(tmp_path / "no.wav")) == {
-        "success": False, "transcript": "", "provider": "talkies", "error": "Could not read the audio file",
-    }
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("TALKIES_TEST_PROFILE_TOKEN=dummy-local-test-token\n", encoding="utf-8")
+    monkeypatch.setenv("TALKIES_TEST_PROFILE_TOKEN", "dummy-ambient-token")
+    multiplex = set_multiplex_context(True)
+    try:
+        scope = set_secret_scope(load_env_file(dotenv))
+        try:
+            assert provider.is_available()
+            assert load_settings().auth_headers == {"Authorization": "Bearer dummy-local-test-token"}
+            assert provider.default_model() == "sherpa-zipformer-en-int8-left-64"
+            assert provider.transcribe(str(tmp_path / "no.wav")) == {
+                "success": False, "transcript": "", "provider": "talkies", "error": "Could not read the audio file",
+            }
+        finally:
+            reset_secret_scope(scope)
+
+        # The active scope is authoritative even if the ambient env and on-disk .env contain a value.
+        scope = set_secret_scope({})
+        try:
+            assert not provider.is_available()
+        finally:
+            reset_secret_scope(scope)
+    finally:
+        reset_multiplex_context(multiplex)
 
 
 def test_connection_refused_fails_open_cleanly(
@@ -133,7 +158,7 @@ def test_final_pass_opt_in_and_default_settings(tmp_path: Path, monkeypatch: pyt
     assert final_pass.model == "istupakov/parakeet-tdt-0.6b-v2-onnx"
     assert final_pass.timeout_s == 6
     assert final_pass.auth_headers == {}
-    (tmp_path / ".env").write_text("TEST_SPEACHES_TOKEN=dummy-speaches-token\n", encoding="utf-8")
+    monkeypatch.setenv("TEST_SPEACHES_TOKEN", "dummy-speaches-token")
     _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://example.test\n"
                                       "      token_env: TEST_SPEACHES_TOKEN\n      timeout_s: 1.25\n")
     final_pass = load_settings().final_pass

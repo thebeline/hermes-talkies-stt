@@ -42,7 +42,7 @@ stt:
       # token_env: SPEACHES_STT_TOKEN  # Omit for unauthenticated Speaches.
 ```
 
-Put the Talkies bearer token in the same profile's `$HERMES_HOME/.env` as `TALKIES_STT_TOKEN=<your token>`, or supply it to the gateway process environment. Do not put the token in `config.yaml` or the URL. The provider reads `stt.talkies` through Hermes's `load_config()` and resolves `token_env` through its profile-aware `get_env_value()` at call time.[1][2]
+Put the Talkies bearer token in the same profile's `$HERMES_HOME/.env` as `TALKIES_STT_TOKEN=<your token>`, or supply it to the gateway process environment for a single-profile deployment. Do not put the token in `config.yaml` or the URL. The provider resolves `token_env` through Hermes's active secret scope at call time.
 
 Use `plugins.isolation: in_process` for this profile: the live adapter calls a Python session object directly; the isolated plugin host does not bridge this interface. Only enable trusted plugins in that profile. Restart the serving Hermes process if enabling the plugin or modifying its files didn't reload it.[3][4][13]
 
