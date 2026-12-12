@@ -9,7 +9,7 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
-def tail(hypothesis: str, words: int = 12) -> str:
+def tail(hypothesis: str, words: int) -> str:
     """The last ``words`` words of ``hypothesis`` for the display-only partial.
 
     Return just the newest ``words``, prefixed with ``… `` when truncated.

@@ -33,7 +33,7 @@ stt:
     tail_padding_ms: 500
     idle_timeout_s: 25
     partial_mode: auto
-    partial_tail_words: 12
+    partial_tail_words: 0
     final_pass:
       enabled: true  # Optional; omit this block to keep Talkies-only dictation.
       url: https://speaches.example.com
@@ -56,7 +56,7 @@ Use `plugins.isolation: in_process` for this profile: the live adapter calls a P
 | `tail_padding_ms` | Defaults to `500` (range 0–10000). Zero PCM sent at normal stop, without a real-time sleep. Set `0` to disable; the tested Sherpa utterance lost the final `S` without padding. |
 | `idle_timeout_s` | Defaults to `25`. The plugin cancels and closes an abandoned stream after this long without new audio frames. It does not measure how long the speaker is silent. |
 | `partial_mode` | `auto` (default) maps Nemotron to `delta` and Sherpa to `snapshot`; other models default to `snapshot`. Override with `snapshot` or `delta` as appropriate for your server. |
-| `partial_tail_words` | Defaults to `12` (range 0–1000). A positive value keeps the last N whole words, prefixed `… ` when truncated. Set `0` to return the full hypothesis. The final transcript is always complete. |
+| `partial_tail_words` | Defaults to `0` (range 0–1000), so Hermes receives the full live hypothesis. A positive value keeps the last N whole words, prefixed `… ` when truncated. The final transcript is always complete. |
 | `language` | Optional Hermes language hint; the plugin sends `en` if Hermes does not supply one. Vocabulary prompts are not supported by the Talkies streaming wire, and Talkies ignores the optional REST prompt.[1][7] |
 | `final_pass.enabled` | Defaults to `false`. When `true`, send the whole recorded take to Speaches at Stop. Live text still comes from Talkies. Voice messages and other file transcription are unchanged. |
 | `final_pass.url` | Required when enabled. The Speaches `https://` origin, without a path, query, fragment, or credentials. The plugin appends `/v1/audio/transcriptions`. |

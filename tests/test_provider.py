@@ -75,7 +75,7 @@ def test_partial_tail_words_rejects_invalid_values(tmp_path: Path, monkeypatch: 
         load_settings()
 
 
-@pytest.mark.parametrize(("yaml", "expected"), [("    partial_tail_words: 20\n", 20), ("", 12)])
+@pytest.mark.parametrize(("yaml", "expected"), [("    partial_tail_words: 20\n", 20), ("", 0)])
 def test_partial_tail_words_accepts_valid_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yaml: str, expected: int) -> None:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
