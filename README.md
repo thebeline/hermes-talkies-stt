@@ -56,9 +56,9 @@ Use `plugins.isolation: in_process` for this profile: the live adapter calls a P
 | `tail_padding_ms` | Defaults to `500` (range 0–10000). Zero PCM sent at normal stop, without a real-time sleep. Set `0` to disable; the tested Sherpa utterance lost the final `S` without padding. |
 | `idle_timeout_s` | Defaults to `25`. The plugin cancels and closes an abandoned stream after this long without new audio frames. It does not measure how long the speaker is silent. |
 | `partial_mode` | `auto` (default) maps Nemotron to `delta` and Sherpa to `snapshot`; other models default to `snapshot`. Override with `snapshot` or `delta` as appropriate for your server. |
-| `partial_tail_words` | Defaults to `12` (range 0–1000). Hermes renders the live partial in a single-line pill that truncates from the front, so the newest words are hidden once the hypothesis outgrows it. The plugin returns only the last N whole words of the hypothesis, prefixed `… ` when truncated. Set `0` to return the full hypothesis (pre-tail behavior). `finalize()` always returns the full transcript regardless of this setting. |
+| `partial_tail_words` | Defaults to `12` (range 0–1000). A positive value keeps the last N whole words, prefixed `… ` when truncated. Set `0` to return the full hypothesis. The final transcript is always complete. |
 | `language` | Optional Hermes language hint; the plugin sends `en` if Hermes does not supply one. Vocabulary prompts are not supported by the Talkies streaming wire, and Talkies ignores the optional REST prompt.[1][7] |
-| `final_pass.enabled` | Defaults to `false`. When `true`, send the whole recorded take to Speaches at Stop. The dictation pill still shows Talkies partials. Voice messages and other file transcription are unchanged. |
+| `final_pass.enabled` | Defaults to `false`. When `true`, send the whole recorded take to Speaches at Stop. Live text still comes from Talkies. Voice messages and other file transcription are unchanged. |
 | `final_pass.url` | Required when enabled. The Speaches `https://` origin, without a path, query, fragment, or credentials. The plugin appends `/v1/audio/transcriptions`. |
 | `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. The model must be available on Speaches. |
 | `final_pass.token_env` | Optional environment variable name. Put the bearer token in the profile's `.env` or gateway environment. Omit this setting to send no `Authorization` header. |
@@ -70,18 +70,10 @@ With the final pass enabled, Hermes sends the entire take as a WAV to the config
 
 On the tested Speaches instance, the 6.625-second fixture took about 0.4–0.6 seconds warm; the 59.625-second repeated clip took about 1.7 seconds warm. The first 6.625-second request took 23.7 seconds, consistent with a cold load, so it would have fallen back on the default budget. On Speaches, `STT_MODEL_TTL=-1` keeps the STT model resident after its first load, at the cost of keeping its memory allocated. Speaches defaults to unloading after 300 idle seconds.[16]
 
-### Dictation pill: newest words (Desktop and Webapp)
-
-On Hermes **1.0.0**, the Portal composer receives the live transcript but renders only a waveform. Enable `talkies-stt` in **Capabilities → Plugins** (Rescan / Reload desktop plugins after updating the checkout). While recording, the Desktop/Webapp half now shows the full live hypothesis in place of the waveform, filling the lane and clipping the oldest words behind an ellipsis on the left so the newest words stay visible (keep `partial_tail_words: 0` so the full hypothesis arrives). An empty partial restores the waveform; Stop still shows the native spinner and inserts the full final transcript.
-
-The SDK has a `composer.bottom` slot beside the Portal strip, but no dictation-state subscription or strip override. The patch reads **that composer's** committed `activity.partial` through React DOM’s private host-props key; it never intercepts sockets, persists speech, or rewrites a bundle. If the markup or props no longer match, the waveform remains. `PORTAL_PREVIEW_VERSIONS` in `plugin/desktop/plugin.js` is an exact allowlist: check a new renderer with the browser test below before adding its version. The renderer console reports skipped versions at INFO. `?shell=classic` remains a fallback.
-
-**Classic:** The original style moves truncation to the start of the existing pill so the newest words stay visible. With it enabled, set `partial_tail_words: 0` if you want the full hypothesis to reach Classic and let CSS do the trimming. This English/LTR style follows Hermes's markup; a selector mismatch reverts the truncation side without affecting dictation.
-
 ## Verify a live round trip
 
 1. Open Desktop or the Webapp connected to the configured gateway. In a browser, use HTTPS or a loopback origin so microphone permission is available.
-2. Start dictation, say a full sentence, pause while still recording, and continue. The pill should update **before** you stop and keep the first sentence as the next one appears.
+2. Start dictation, say a full sentence, pause while still recording, and continue. The native live transcript should update **before** you stop.
 3. Stop mid-flow after a clearly spoken last word. Check the final text, including that word. To exercise the independent file path, send a recorded voice message or turn off `stt.streaming` and dictate again.
 
 ### Automated tests
@@ -94,15 +86,6 @@ python -m venv .venv
 python -m pip install -r requirements-test.txt
 export PYTHONPATH=/absolute/path/to/hermes-agent
 python -m pytest -q -m 'not integration'
-```
-
-To exercise the actual Hermes 1.0.0 Webapp bundle, run the following in that venv. The test loads the plugin through the browser's normal loader and drives the real recorder with a fake mic and synthetic partial/final WebSocket frames. It does not contact a gateway or require credentials.
-
-```sh
-python -m pip install playwright==1.65.3
-python -m playwright install chromium --only-shell
-HERMES_WEBAPP_DIST=/absolute/path/to/hermes-agent/apps/desktop/dist-webapp \
-  python -m pytest -q tests/test_portal_preview.py
 ```
 
 For integration tests, run an authenticated disposable Talkies v0.18.0 CPU server with the Sherpa model and a **single** stream slot. For example, with `TALKIES_AUTH_TOKEN` already exported from your local secret store:
