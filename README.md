@@ -1,12 +1,20 @@
 # Talkies STT for Hermes Agent
 
-`talkies-stt` registers the `talkies` speech-to-text provider. It streams microphone audio from the Hermes gateway to a self-hosted Talkies v0.18.0 server and returns live transcript updates to Desktop and Webapp dictation. It also supports recorded audio and voice messages through Talkies's file endpoint.[1][5][7]
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+![Talkies STT for Hermes Agent](docs/banner.png)
+
+`talkies-stt` adds the `talkies` speech-to-text provider to [Hermes Agent](https://hermesagent.com/). Hermes streams microphone audio to your Talkies server and shows the transcript as you speak. The same provider transcribes audio files and voice messages. An optional Speaches pass can replace the final dictation text when you stop recording.
+
+## Requirements
+
+- Hermes Agent **1.0.2 or newer**.
+- A reachable, authenticated [Talkies v0.18.0](https://github.com/psyb0t/docker-talkies/tree/v0.18.0) server with your chosen speech recognition model enabled.
+- Optional: a reachable [Speaches](https://speaches.ai/) server with your chosen model available, for the final dictation pass.
 
 ## Install
 
-Use a Hermes build with the streaming transcription provider API (verified against `aadbd976`) and a Talkies v0.18.0 server with your chosen ASR model enabled. The plugin uses Hermes's `websockets.sync.client` and `httpx` for transport. Both are already present in the pinned Hermes runtime; no gateway dependencies need to be installed.[4][6][13]
-
-On the host or in the container running Hermes, from this repository:
+The plugin lives in the `plugin/` subdirectory. To install it from Git, pass the repository URL ending in `#plugin` to `hermes plugins install` and follow the prompts. For a local checkout, run these commands from its root on the host running Hermes:
 
 ```sh
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
@@ -15,13 +23,15 @@ ln -s "$PWD/plugin" "$HERMES_HOME/plugins/talkies-stt"
 hermes plugins enable talkies-stt
 ```
 
-If the gateway can't see the symlink target, copy `plugin/` to `$HERMES_HOME/plugins/talkies-stt/` instead. The directory must contain both `plugin.yaml` and `__init__.py`. Hermes discovers the manifest, imports the directory as a package, and calls `register(ctx)`.[1][3][14]
+Use the serving profile's `HERMES_HOME` if it is not the default. If Hermes runs in a container that cannot see the symlink target, copy `plugin/` to that profile's `plugins/talkies-stt/` directory instead.
 
-Add or merge these settings in the active profile's `config.yaml` (`hermes config edit`):
+## Configure
+
+Merge the following into the serving profile's configuration (`hermes config edit`), replacing the example server addresses with yours:
 
 ```yaml
 plugins:
-  isolation: in_process
+  isolation: in_process  # Required only for live streaming.
 stt:
   enabled: true
   provider: talkies
@@ -30,55 +40,66 @@ stt:
     url: wss://talkies.example.com
     model: nemotron-3.5-asr-0.6b
     token_env: TALKIES_STT_TOKEN
-    tail_padding_ms: 500
-    idle_timeout_s: 25
-    partial_mode: auto
     partial_tail_words: 0
-    final_pass:
-      enabled: true  # Optional; omit this block to keep Talkies-only dictation.
+    final_pass:  # Optional; omit this block for Talkies-only dictation.
+      enabled: true
       url: https://speaches.example.com
       model: istupakov/parakeet-tdt-0.6b-v2-onnx
       timeout_s: 6
-      # token_env: SPEACHES_STT_TOKEN  # Omit for unauthenticated Speaches.
+      # token_env: SPEACHES_STT_TOKEN  # Omit if Speaches does not require auth.
 ```
 
-Put the Talkies bearer token in the same profile's `$HERMES_HOME/.env` as `TALKIES_STT_TOKEN=<your token>`, or supply it to the gateway process environment for a single-profile deployment. Do not put the token in `config.yaml` or the URL. The provider resolves `token_env` through Hermes's active secret scope at call time.
+**Live streaming requires `plugins.isolation: in_process`.** The isolated plugin host cannot proxy the live stream session object. This setting affects the profile's plugins, so enable only plugins you trust. File transcription is a plain request/response call and does not require `in_process`; for file-only use, omit the isolation override, set `stt.streaming: false`, and omit `final_pass`.
 
-Use `plugins.isolation: in_process` for this profile: the live adapter calls a Python session object directly; the isolated plugin host does not bridge this interface. Only enable trusted plugins in that profile. Restart the serving Hermes process if enabling the plugin or modifying its files didn't reload it.[3][4][13]
+Set `TALKIES_STT_TOKEN` in the serving profile's `.env`, or in the Hermes process environment for a single-profile deployment. If Speaches requires authentication, configure its `token_env` and set that variable the same way. If the running Hermes process did not reload the plugin after enabling it, restart that process before testing.
 
 ### Provider options
 
+Settings below are relative to `stt.talkies` unless noted otherwise.
+
 | Setting | Meaning |
 | --- | --- |
-| `url` | Required. A `ws://` or `wss://` origin, or that origin's full `/v1/audio/transcriptions/stream` URL. Use `wss://` with a trusted certificate outside a trusted loopback or private network. |
-| `model` | Defaults to `nemotron-3.5-asr-0.6b`. For a CPU deployment, start with `sherpa-zipformer-en-int8-left-64`, the model verified for live dictation here. |
-| `token_env` | Defaults to `TALKIES_STT_TOKEN`. The token for the authenticated Talkies server, named by environment variable. |
-| `tail_padding_ms` | Defaults to `500` (range 0–10000). Zero PCM sent at normal stop, without a real-time sleep. Set `0` to disable; the tested Sherpa utterance lost the final `S` without padding. |
-| `idle_timeout_s` | Defaults to `25`. The plugin cancels and closes an abandoned stream after this long without new audio frames. It does not measure how long the speaker is silent. |
-| `partial_mode` | `auto` (default) maps Nemotron to `delta` and Sherpa to `snapshot`; other models default to `snapshot`. Override with `snapshot` or `delta` as appropriate for your server. |
-| `partial_tail_words` | Defaults to `0` (range 0–1000), so Hermes receives the full live hypothesis. A positive value keeps the last N whole words, prefixed `… ` when truncated. The final transcript is always complete. |
-| `language` | Optional Hermes language hint; the plugin sends `en` if Hermes does not supply one. Vocabulary prompts are not supported by the Talkies streaming wire, and Talkies ignores the optional REST prompt.[1][7] |
-| `final_pass.enabled` | Defaults to `false`. When `true`, send the whole recorded take to Speaches at Stop. Live text still comes from Talkies. Voice messages and other file transcription are unchanged. |
-| `final_pass.url` | Required when enabled. The Speaches `https://` origin, without a path, query, fragment, or credentials. The plugin appends `/v1/audio/transcriptions`. |
+| `url` | Required. A `ws://` or `wss://` origin, or its full `/v1/audio/transcriptions/stream` URL. Use `wss://` with a trusted certificate outside a trusted network. |
+| `model` | Defaults to `nemotron-3.5-asr-0.6b`. For CPU inference, try `sherpa-zipformer-en-int8-left-64`. |
+| `token_env` | Defaults to `TALKIES_STT_TOKEN`. The environment variable name, not the token. |
+| `tail_padding_ms` | Defaults to `500` (0–10000). Sends zero PCM at normal stop without sleeping; `0` disables padding. Keep the default if the ends of words are clipped. |
+| `idle_timeout_s` | Defaults to `25`. Closes an abandoned stream after this many seconds without new audio frames. It does not measure silence in received audio. |
+| `partial_mode` | `auto` (default) uses `delta` for Nemotron and `snapshot` for Sherpa and other models. Override if your model emits a different partial format. |
+| `partial_tail_words` | Defaults to `0` (0–1000), sending the full live hypothesis to Hermes's native dictation renderer. A positive value shows only the last N words, prefixed `… ` when truncated. The final transcript is not clipped. |
+| `stt.language` | Hermes language hint; the plugin sends `en` if Hermes does not supply a hint. Vocabulary prompts are not supported. |
+| `final_pass.enabled` | Defaults to `false`. At Stop, sends the complete recording to Speaches; live text and file transcription still come from Talkies. |
+| `final_pass.url` | Required when enabled. An `https://` origin with no path, query, fragment, or credentials. |
 | `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. The model must be available on Speaches. |
-| `final_pass.token_env` | Optional environment variable name. Put the bearer token in the profile's `.env` or gateway environment. Omit this setting to send no `Authorization` header. |
-| `final_pass.timeout_s` | Positive number, defaults to `6` seconds. The request starts alongside the Talkies flush and cannot extend the plugin's 18-second overall finalize budget. |
+| `final_pass.token_env` | Optional environment variable name for the Speaches bearer token. Omit to send no auth header. |
+| `final_pass.timeout_s` | Positive number, defaults to `6`. The request runs alongside the Talkies flush, within the plugin's 18-second overall finalize budget. |
 
-### Final pass latency
+### Optional Speaches final pass
 
-With the final pass enabled, Hermes sends the entire take as a WAV to the configured Speaches server. A non-empty response received within budget replaces the live text at Stop, even if Talkies failed. A timeout, error, empty response, or take over the 20 MiB PCM buffer limit falls back to Talkies. Empty or abandoned takes aren't sent. The gateway's `Talkies final pass` INFO line reports audio length, pass duration, stop-to-text time, and outcome without transcript text or credentials.
+A non-empty Speaches response received within budget replaces the live text at Stop, even if the Talkies stream did not finalize. If Speaches fails, times out, returns no text, or the take exceeds the 20 MiB PCM buffer limit, the plugin falls back to Talkies. Empty and abandoned takes aren't sent to Speaches.
 
-On the tested Speaches instance, the 6.625-second fixture took about 0.4–0.6 seconds warm; the 59.625-second repeated clip took about 1.7 seconds warm. The first 6.625-second request took 23.7 seconds, consistent with a cold load, so it would have fallen back on the default budget. On Speaches, `STT_MODEL_TTL=-1` keeps the STT model resident after its first load, at the cost of keeping its memory allocated. Speaches defaults to unloading after 300 idle seconds.[16]
+**Measurements from one deployment, not expected performance:** a 6.625-second clip took 0.4–0.6 seconds warm and 23.7 seconds on the first request; a 59.625-second clip took about 1.7 seconds warm. The first request would have exceeded the default timeout. If cold loads cause repeated fallbacks, [Speaches can keep the STT model loaded](https://speaches.ai/configuration/#speaches.config.Config.stt_model_ttl) with `STT_MODEL_TTL=-1`, at the cost of keeping its memory allocated.
 
-## Verify a live round trip
+## Disclosure
 
-1. Open Desktop or the Webapp connected to the configured gateway. In a browser, use HTTPS or a loopback origin so microphone permission is available.
-2. Start dictation, say a full sentence, pause while still recording, and continue. The native live transcript should update **before** you stop.
-3. Stop mid-flow after a clearly spoken last word. Check the final text, including that word. To exercise the independent file path, send a recorded voice message or turn off `stt.streaming` and dictate again.
+- **Talkies:** The plugin sends microphone frames by WebSocket to the configured Talkies server at `/v1/audio/transcriptions/stream`. For file transcription it reads the audio file supplied by Hermes and uploads it as multipart audio to `/v1/audio/transcriptions` on the same server. Talkies determines file codec and size support.
+- **Speaches (optional):** At Stop, the plugin sends the full take as a WAV to `/v1/audio/transcriptions` on the configured Speaches server. The PCM buffer is in memory; the plugin does not save this WAV to disk.
+- **Credentials:** Set `token_env` to a variable name. Hermes resolves the token from its secret scope; the plugin sends it only as a bearer header to the server it's for. Never put token values in the configuration or a URL.
+- **Telemetry:** The plugin sends no telemetry. It logs timing and outcomes locally without transcript text or credentials. It runs no shell commands; its workers are scoped to dictation sessions.
 
-### Automated tests
+## Verify or troubleshoot
 
-Use a real Hermes source checkout at `aadbd976`, not stubs for its provider classes:
+1. Connect a Hermes client that supports live dictation. In a browser, use HTTPS or a loopback origin for microphone access.
+2. Dictate a sentence, pause while still recording, and continue speaking. Confirm that the native transcript updates before you stop and keeps the newest words visible.
+3. Stop and check the final text. To check file transcription independently, send a voice message or turn off `stt.streaming` and dictate again.
+
+- **No live text:** Check `hermes plugins list`, the serving profile, `plugins.isolation`, and `stt.streaming`. A reverse proxy must forward both the WebSocket upgrade and bearer header on `/v1/audio/transcriptions/stream`.
+- **Live works but files fail:** The same server must also accept authenticated `POST /v1/audio/transcriptions`. Check the proxy route, available model, and server upload limits.
+- **Unauthorized:** Confirm the configured variable name and that the Talkies token matches the server's `TALKIES_AUTH_TOKEN`. Don't paste token values into logs.
+- **The stream will not open:** Check the model slug, preload a slow-starting model, or check for exhausted stream slots. Sherpa may produce uppercase text without punctuation; try Nemotron if casing and punctuation matter.
+
+## Development
+
+Use a Hermes Agent 1.0.2+ source checkout so the unit tests exercise the real provider API and loader:
 
 ```sh
 python -m venv .venv
@@ -86,9 +107,10 @@ python -m venv .venv
 python -m pip install -r requirements-test.txt
 export PYTHONPATH=/absolute/path/to/hermes-agent
 python -m pytest -q -m 'not integration'
+hermes plugins validate ./plugin
 ```
 
-For integration tests, run an authenticated disposable Talkies v0.18.0 CPU server with the Sherpa model and a **single** stream slot. For example, with `TALKIES_AUTH_TOKEN` already exported from your local secret store:
+The unit tests use loopback sockets and do not require a running Talkies or Speaches server. For the Talkies integration suite, use a disposable authenticated Talkies v0.18.0 CPU server with Sherpa preloaded and **one** stream slot. For example, with `TALKIES_AUTH_TOKEN` already available in your environment:
 
 ```sh
 docker run --rm --name talkies-stt-test -p 127.0.0.1:28865:8000 \
@@ -99,54 +121,12 @@ docker run --rm --name talkies-stt-test -p 127.0.0.1:28865:8000 \
   psyb0t/talkies:v0.18.0
 ```
 
-In the test shell, set `TALKIES_STT_TOKEN` to that same secret without printing it. After `/healthz` reports the enabled model, run `python -m pytest -q -m integration -ra` with the venv and `PYTHONPATH` above. `TALKIES_TEST_URL` defaults to `ws://127.0.0.1:28865`. The integration suite skips when the server isn't listening; a running server with the wrong model, no auth, or missing credentials fails the tests. The tests cover paced growing partials, the padding/no-padding last-word comparison, a pause and resumed speech, idle slot release, authentication failure, and REST file upload. The fast tier covers server-down open, real Hermes plugin registration, byte and control frames over loopback, and both assembly modes.
+Set `TALKIES_STT_TOKEN` to the same secret without printing it. Once `/healthz` reports the model, run `python -m pytest -q -m integration -ra tests/test_integration.py`. `TALKIES_TEST_URL` defaults to `ws://127.0.0.1:28865`.
 
-The bundled `tests/fixtures/speech.wav` is LibriSpeech `test-clean` utterance `1089-134686-0002`, from Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur's LibriSpeech corpus (CC BY 4.0). It was converted from FLAC to mono 16 kHz PCM16 WAV; the decoded PCM was compared byte-for-byte with the official release. `TALKIES_TEST_WAV` can point at another copy of this same utterance.[11]
+For the Speaches integration test, set `SPEACHES_TEST_URL=https://speaches.example.com` and, if required, `SPEACHES_TEST_TOKEN`. Run `python -m pytest -q -s tests/test_speaches_integration.py` to check transcription and report request timings.
 
-To check the final pass against a real Speaches server, use the same venv and `PYTHONPATH`. Set `SPEACHES_TEST_TOKEN` in the environment only if the server requires a bearer token:
+The streaming implementation follows the [Talkies WebSocket protocol](https://psyb0t.github.io/docker-talkies/streaming). Snapshot-mode endpoints commit the current segment; delta mode requests word metadata so it can join Nemotron's partial token fragments without inserting spurious spaces. The Nemotron fixture contains four captured Talkies v0.18.0 partials; the endpoint and final-tail cases are based on the server source, not a complete Nemotron integration run.
 
-```sh
-SPEACHES_TEST_URL=https://speaches.example.com python -m pytest -q -s tests/test_speaches_integration.py
-```
+## License and attribution
 
-The test checks `/v1/models` before sending audio, verifies casing and punctuation on the original fixture, and prints request timings for the first request, an immediate repeat, and a roughly 60-second repeat of the fixture.
-
-### Troubleshooting
-
-- **No live text or file-only fallback:** Check the serving profile, `hermes plugins list`, `plugins.isolation`, and `stt.streaming`. Ensure the gateway can reach the Talkies host and the reverse proxy passes the WebSocket upgrade and bearer header on `/v1/audio/transcriptions/stream`.
-- **Unauthorized:** Check that `token_env` names the correct secret for this profile and that it matches the server's `TALKIES_AUTH_TOKEN`. Don't paste tokens into logs or URLs.
-- **Endings are clipped:** Keep the default `tail_padding_ms: 500` or compare a different value on your target model.
-- **Sherpa outputs uppercase without punctuation:** That's the tested model's native output. Try Nemotron on a server fast enough for real-time inference if casing and punctuation matter.
-- **Model not found or stream won't open:** Check which slug Talkies serves and whether the server can make the model ready before the handshake deadline. Preload it if startup is slow. Abandoned sessions self-cancel; if you still see slot exhaustion, check other clients and the server's stream limit.
-- **Live works but voice messages fail:** A WebSocket-only reverse proxy route is not enough. The gateway must also reach authenticated `POST /v1/audio/transcriptions` on the same origin. Files are uploaded as-is; Talkies and its server-side FFmpeg determine codec support and upload limits. No decoder runs in the plugin.[7]
-
-## Protocol and verification notes
-
-- Hermes's ABC requires synchronous 16 kHz mono s16le `push_audio` and result-envelope `finalize`; the adapter polls the latest whole hypothesis, including on its 250 ms idle polls (`transcription_provider.py:19–66`, `streaming.py:429–445`). Its 20 s `finalize` budget and wrapper-only cancel (`streaming.py:135–145`, `audio.py:548–606`) are why the plugin bounds its own finalize and cleans up independently.[4][5][13]
-- Talkies waits for `start`, replies `ready`, accepts aligned PCM, then sends `final` and `stats` before close 1000 on `end`. A `cancel` aborts and returns canceled stats (`server.py:516–633`). The plugin waits for both `final` and `stats` on normal completion.[7][12]
-- Sherpa snapshots repeat the entire current segment. `endpoint` commits the segment even with `is_final: false`; the model resets, and `final` covers only the remainder (`sherpa.py:205–246`).[8]
-- Talkies calls the native JSON feed and finalize methods (`parakeet_cpp.py:428–476, 541–591`; `parakeet_capi.cpp:587–670`).[9][15]
-  Its server strips boundary whitespace from the token deltas (`server.py:497–512`), so fragments like `ear` and `ly` cannot safely be joined with spaces.[7]
-  The plugin requests `word_timestamps: true` specifically in `delta` mode and uses the append-only `words[].word` entries, not the timestamps. Native finalization drains the last open word (`streaming.cpp:186–233`).[10]
-  Snapshot mode uses `word_timestamps: false`.
-- Talkies v0.18.0 exposes the same model registry to its multipart ASR route (`server.py:979–1107, 1221–1230`). The plugin uses that route for file fallback.[7]
-- The Sherpa tests ran against the pinned Talkies source on CPU. `tests/fixtures/nemotron-partials.json` contains four actual Nemotron WebSocket partials from the same release and CPU native library. The one-core sandbox did not complete the full Nemotron take within the capture window; its endpoint and final-tail tests are source-derived. No production TLS gateway or GPU inference was tested.
-
-## Sources
-
-[1] https://github.com/NousResearch/hermes-agent/blob/aadbd976/website/docs/user-guide/features/tts.md
-[2] https://github.com/NousResearch/hermes-agent/blob/aadbd976/hermes_cli/config.py
-[3] https://github.com/NousResearch/hermes-agent/blob/aadbd976/hermes_cli/plugins_loader.py
-[4] https://github.com/NousResearch/hermes-agent/blob/aadbd976/speech/transcription/streaming.py
-[5] https://github.com/NousResearch/hermes-agent/blob/aadbd976/hermes_cli/web_routers/audio.py
-[6] https://github.com/NousResearch/hermes-agent/blob/aadbd976/pyproject.toml
-[7] https://github.com/psyb0t/docker-talkies/blob/v0.18.0/src/talkies/server.py
-[8] https://github.com/psyb0t/docker-talkies/blob/v0.18.0/src/talkies/models/sherpa.py
-[9] https://github.com/mudler/parakeet.cpp/blob/e270af73b94c9a5c37ec516230219ed4580e1db6/src/parakeet_capi.cpp
-[10] https://github.com/mudler/parakeet.cpp/blob/e270af73b94c9a5c37ec516230219ed4580e1db6/src/streaming.cpp
-[11] https://www.openslr.org/12
-[12] https://psyb0t.github.io/docker-talkies/streaming
-[13] https://github.com/NousResearch/hermes-agent/blob/aadbd976/agent/transcription_provider.py
-[14] https://github.com/NousResearch/hermes-agent/blob/aadbd976/hermes_cli/plugins_discovery.py
-[15] https://github.com/psyb0t/docker-talkies/blob/v0.18.0/src/talkies/models/parakeet_cpp.py
-[16] https://speaches.ai/configuration/#speaches.config.Config.stt_model_ttl
+The plugin code is [MIT licensed](LICENSE). `tests/fixtures/speech.wav` is `test-clean` utterance `1089-134686-0002` from the [LibriSpeech corpus](https://www.openslr.org/12) by Vassil Panayotov, Guoguo Chen, Daniel Povey, and Sanjeev Khudanpur, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The original FLAC was converted to mono 16 kHz PCM16 WAV. `TALKIES_TEST_WAV` can point to another copy of the same utterance.
