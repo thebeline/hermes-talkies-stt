@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unicodedata import category
+
 from .settings import PartialMode
 
 
@@ -40,13 +42,9 @@ class Transcript:
         text = self.text
         if self._fragments:
             complete = "".join(self._current.split())
-            # Compare the original prefix before folding case, so the offset
-            # into the displayed text is unaffected. Leave punctuation exact.
-            prefix = self._fragments[:len(complete)]
-            if prefix.casefold() == complete.casefold():
-                pending = self._fragments[len(prefix):]
-                if pending:
-                    return f"{text} {pending}" if text else pending
+            pending = _pending_delta(self._fragments, complete)
+            if pending:
+                return f"{text} {pending}" if text else pending
         return text
 
     def apply(self, event: dict[str, object]) -> None:
@@ -74,6 +72,20 @@ class Transcript:
                 self._committed.append(self._current)
             self._current = ""
             self._fragments = ""
+
+
+def _pending_delta(fragments: str, complete: str) -> str:
+    if fragments[:len(complete)].casefold() == complete.casefold():
+        return fragments[len(complete):]
+    # Text deltas have no word boundaries. Estimate the confirmed width without
+    # punctuation, rather than dropping every pending character on a mismatch.
+    remaining = sum(not category(char).startswith("P") for char in complete)
+    for index, char in enumerate(fragments):
+        if not category(char).startswith("P"):
+            if remaining == 0:
+                return fragments[index:]
+            remaining -= 1
+    return ""
 
 
 def _word_text(record: object) -> str:

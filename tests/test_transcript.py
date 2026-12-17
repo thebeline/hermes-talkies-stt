@@ -94,13 +94,16 @@ def test_recorded_nemotron_partials_include_the_pending_word() -> None:
     assert transcript.text == transcript.hypothesis == "After early"
 
 
-def test_delta_preview_requires_a_matching_word_prefix_and_resets_at_endpoint() -> None:
+def test_delta_preview_keeps_pending_words_when_punctuation_differs() -> None:
     transcript = Transcript("delta")
-    transcript.apply({"type": "partial", "text": "aFTER ear", "words": [{"word": "After"}]})
+    transcript.apply({"type": "partial", "text": "aFTERear", "words": [{"word": "After", "start": 0.64, "end": 0.88}]})
     assert transcript.hypothesis == "After ear"
-    transcript.apply({"type": "partial", "text": "ly nightfall", "words": [{"word": "early,"}]})
-    assert transcript.hypothesis == "After early,"
-    transcript.apply({"type": "endpoint", "text": "", "words": []})
+    transcript.apply({"type": "partial", "text": "lynight", "words": [{"word": "early,", "start": 1.04, "end": 1.36}]})
+    assert transcript.hypothesis == "After early, night"
+    transcript.apply({"type": "partial", "text": "fall", "words": []})
+    assert transcript.hypothesis == "After early, nightfall"
+    transcript.apply({"type": "endpoint", "text": ".", "words": [{"word": "nightfall.", "start": 1.52, "end": 1.84}]})
     transcript.apply({"type": "partial", "text": "then", "words": []})
-    assert transcript.hypothesis == "After early, then"
-    assert transcript.text == "After early,"
+    assert transcript.hypothesis == "After early, nightfall. then"
+    transcript.apply({"type": "final", "text": "", "words": [{"word": "then", "start": 2.28, "end": 2.48}]})
+    assert transcript.hypothesis == transcript.text == "After early, nightfall. then"
