@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from itertools import chain
 from unicodedata import category
 
 from .settings import PartialMode
+
+
+# Talkies removes standalone language-tag word records but only strips a tag
+# from native delta text if it is at the end of that delta.
+_LANGUAGE_TAG = re.compile(r"(?<!\S)<[a-z]{2,3}(?:-[a-z]{2,4})?>(?=\s|$)", re.IGNORECASE | re.ASCII)
 
 
 def normalize(text: str) -> str:
@@ -44,8 +50,7 @@ class Transcript:
         """The live preview, including any unconfirmed delta text."""
         text = self.text
         if self._fragments:
-            complete = "".join(self._current.split())
-            pending = _pending_delta(self._fragments, complete)
+            pending = _pending_delta(self._fragments, self._current)
             if pending:
                 return f"{text} {pending}" if text else pending
         return text
@@ -86,11 +91,11 @@ class Transcript:
             # line up one-to-one with the words in the displayed snapshot.
             self._current_ends = ends if len(ends) == count else [None] * count
         else:
-            if kind == "partial":
-                # Talkies strips spaces even when a delta begins mid-word.
-                # Keep fragments only for display; word records drive assembly.
-                self._fragments += text.replace(" ", "")
             if isinstance(records, list):
+                if kind == "partial":
+                    # Native deltas lose edge spaces, not the spaces inside an
+                    # event. Keep those boundaries and drop metadata from preview.
+                    self._fragments += _LANGUAGE_TAG.sub("", text).strip()
                 text = " ".join(words)
             else:
                 ends = [None] * len(text.split())
@@ -108,17 +113,24 @@ class Transcript:
 
 
 def _pending_delta(fragments: str, complete: str) -> str:
-    if fragments[:len(complete)].casefold() == complete.casefold():
-        return fragments[len(complete):]
-    # Text deltas have no word boundaries. Estimate the confirmed width without
-    # punctuation, rather than dropping every pending character on a mismatch.
-    remaining = sum(not category(char).startswith("P") for char in complete)
+    # Native word records trail by one open word. Expose it only after matching
+    # the confirmed prefix by content; equal widths can cut inside an old word.
+    confirmed = "".join(_alignment_char(char) for char in complete)
+    matched = 0
     for index, char in enumerate(fragments):
-        if not category(char).startswith("P"):
-            if remaining == 0:
-                return fragments[index:]
-            remaining -= 1
+        piece = _alignment_char(char)
+        if not piece:
+            continue
+        if matched == len(confirmed):
+            return fragments[index:].strip()
+        if not confirmed.startswith(piece, matched):
+            return ""
+        matched += len(piece)
     return ""
+
+
+def _alignment_char(char: str) -> str:
+    return "" if char.isspace() or category(char).startswith("P") else char.casefold()
 
 
 def _word_text(record: object) -> str:
