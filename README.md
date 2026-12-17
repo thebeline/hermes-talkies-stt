@@ -73,7 +73,7 @@ Settings below are relative to `stt.talkies` unless noted otherwise.
 | `final_pass.token_env` | Optional environment variable name for the Speaches bearer token. Omit to send no auth header. |
 | `final_pass.timeout_s` | Positive finite number, defaults to `6`. Timeout per request. At Stop, the tail and any outstanding requests share the plugin's 18-second finalize budget, so values above 18 cannot extend the wait. |
 | `final_pass.segment_min_s` | Positive finite number, defaults to `45`. Minimum elapsed audio in the current segment before a sentence boundary can trigger a cut. Not a disable switch. |
-| `final_pass.segment_max_s` | Positive finite number, defaults to `120` and must be at least `segment_min_s`. Once reached, the plugin can cut at a pause without sentence punctuation. |
+| `final_pass.segment_max_s` | Positive finite number, defaults to `90` and must be at least `segment_min_s`. Once reached, the plugin can cut at a pause without sentence punctuation. |
 | `final_pass.segment_pause_ms` | Positive finite number, defaults to `700`. Minimum time the audio must stay quiet before the plugin can cut. |
 
 ### Optional Speaches final pass

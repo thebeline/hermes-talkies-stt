@@ -179,7 +179,7 @@ def test_final_pass_opt_in_and_default_settings(tmp_path: Path, monkeypatch: pyt
     assert final_pass.url == "https://example.test/v1/audio/transcriptions"
     assert final_pass.model == "istupakov/parakeet-tdt-0.6b-v2-onnx"
     assert final_pass.timeout_s == 6
-    assert (final_pass.segment_min_s, final_pass.segment_max_s, final_pass.segment_pause_ms) == (45, 120, 700)
+    assert (final_pass.segment_min_s, final_pass.segment_max_s, final_pass.segment_pause_ms) == (45, 90, 700)
     assert final_pass.auth_headers == {}
     monkeypatch.setenv("TEST_SPEACHES_TOKEN", "dummy-speaches-token")
     _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://example.test\n"
