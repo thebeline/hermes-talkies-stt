@@ -4,13 +4,13 @@
 
 ![Talkies STT for Hermes Agent](docs/banner.png)
 
-`talkies-stt` adds the `talkies` speech-to-text provider to [Hermes Agent](https://hermesagent.com/). Hermes streams microphone audio to your Talkies server and shows the transcript as you speak. The same provider transcribes audio files and voice messages. An optional Speaches pass can replace the final dictation text when you stop recording.
+`talkies-stt` adds the `talkies` speech-to-text provider to [Hermes Agent](https://hermesagent.com/). Hermes streams microphone audio to your Talkies server and shows the transcript as you speak. The same provider transcribes audio files and voice messages. An optional final pass through any OpenAI-compatible transcription endpoint can replace the final dictation text when you stop recording.
 
 ## Requirements
 
 - Hermes Agent **1.0.2 or newer**.
 - A reachable, authenticated [Talkies v0.18.0](https://github.com/psyb0t/docker-talkies/tree/v0.18.0) server with your chosen speech recognition model enabled.
-- Optional: a reachable [Speaches](https://speaches.ai/) server with your chosen model available, for the final dictation pass.
+- Optional: an OpenAI-compatible `/v1/audio/transcriptions` endpoint with your chosen model available, for the final dictation pass. [Speaches](https://speaches.ai/) is one self-hosted option; a Talkies server or OpenAI's API also fits. Endpoints served under a different path prefix are not supported.
 
 ## Install
 
@@ -46,12 +46,12 @@ stt:
       url: https://speaches.example.com
       model: istupakov/parakeet-tdt-0.6b-v2-onnx
       timeout_s: 6
-      # token_env: SPEACHES_STT_TOKEN  # Omit if Speaches does not require auth.
+      # token_env: SPEACHES_STT_TOKEN  # Omit if the endpoint does not require auth.
 ```
 
 **Live streaming requires `plugins.isolation: in_process`.** The isolated plugin host cannot proxy the live stream session object. This setting affects the profile's plugins, so enable only plugins you trust. File transcription is a plain request/response call and does not require `in_process`; for file-only use, omit the isolation override, set `stt.streaming: false`, and omit `final_pass`.
 
-Set `TALKIES_STT_TOKEN` in the serving profile's `.env`, or in the Hermes process environment for a single-profile deployment. If Speaches requires authentication, configure its `token_env` and set that variable the same way. If the running Hermes process did not reload the plugin after enabling it, restart that process before testing.
+Set `TALKIES_STT_TOKEN` in the serving profile's `.env`, or in the Hermes process environment for a single-profile deployment. If the final-pass endpoint requires authentication, configure its `token_env` and set that variable the same way. If the running Hermes process did not reload the plugin after enabling it, restart that process before testing.
 
 ### Provider options
 
@@ -67,22 +67,31 @@ Settings below are relative to `stt.talkies` unless noted otherwise.
 | `partial_mode` | `auto` (default) uses `delta` for Nemotron and `snapshot` for Sherpa and other models. Override if your model emits a different partial format. |
 | `partial_tail_words` | Defaults to `0` (0–1000), sending the full live hypothesis to Hermes's native dictation renderer. A positive value shows only the last N words, prefixed `… ` when truncated. The final transcript is not clipped. |
 | `stt.language` | Hermes language hint; the plugin sends `en` if Hermes does not supply a hint. Vocabulary prompts are not supported. |
-| `final_pass.enabled` | Defaults to `false`. At Stop, sends the complete recording to Speaches; live text and file transcription still come from Talkies. |
-| `final_pass.url` | Required when enabled. An `https://` origin with no path, query, fragment, or credentials. |
-| `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. The model must be available on Speaches. |
-| `final_pass.token_env` | Optional environment variable name for the Speaches bearer token. Omit to send no auth header. |
-| `final_pass.timeout_s` | Positive number, defaults to `6`. The request runs alongside the Talkies flush, within the plugin's 18-second overall finalize budget. |
+| `final_pass.enabled` | Defaults to `false`. Enables the final pass for the final dictation text; live text and file transcription still come from Talkies. |
+| `final_pass.url` | Required when enabled. An `https://` origin with no path, query, fragment, or credentials; the plugin posts to `/v1/audio/transcriptions` on it. |
+| `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. This is a Speaches model id; set the id your endpoint serves. |
+| `final_pass.token_env` | Optional environment variable name for the endpoint's bearer token. Omit to send no auth header. |
+| `final_pass.timeout_s` | Positive finite number, defaults to `6`. Timeout per request. At Stop, the tail and any outstanding requests share the plugin's 18-second finalize budget, so values above 18 cannot extend the wait. |
+| `final_pass.segment_min_s` | Positive finite number, defaults to `15`. Minimum elapsed audio (including silence) in the current segment before a sentence boundary can trigger a cut. Not a disable switch. |
+| `final_pass.segment_max_s` | Positive finite number, defaults to `30` and must be at least `segment_min_s`. Once reached, the plugin can cut at a pause without sentence punctuation. |
+| `final_pass.min_silence_ms` | Positive finite number, defaults to `500`. Minimum time the audio must stay quiet before the plugin can cut. |
 
-### Optional Speaches final pass
+### Optional final pass
 
-A non-empty Speaches response received within budget replaces the live text at Stop, even if the Talkies stream did not finalize. If Speaches fails, times out, returns no text, or the take exceeds the 20 MiB PCM buffer limit, the plugin falls back to Talkies. Empty and abandoned takes aren't sent to Speaches.
+While you record, a live hypothesis ending in `.`, `?`, or `!` can trigger a cut only if it arrives during the quiet run and the segment and pause meet their minimum durations. At the maximum segment duration, the plugin cuts without requiring punctuation: it uses the longest qualifying pause that already ended after the minimum, or the next qualifying pause if there isn't one. Cuts land at the midpoint of the pause, never during speech. The plugin sends parts to the final-pass endpoint in order, one at a time, with the remainder sent at Stop. Silent parts are skipped, including a silent tail.
 
-**Measurements from one deployment, not expected performance:** a 6.625-second clip took 0.4–0.6 seconds warm and 23.7 seconds on the first request; a 59.625-second clip took about 1.7 seconds warm. The first request would have exceeded the default timeout. If cold loads cause repeated fallbacks, [Speaches can keep the STT model loaded](https://speaches.ai/configuration/#speaches.config.Config.stt_model_ttl) with `STT_MODEL_TTL=-1`, at the cost of keeping its memory allocated.
+When joining non-empty results, the plugin keeps existing terminal punctuation and otherwise restores the live mark at a sentence cut or adds a period at a forced cut before an uppercase word other than `I`, `I'm`, `I'll`, `I'd`, or `I've`.
+
+The plugin can use the joined result even if Talkies didn't finalize. An empty reply from a part with less than one second of voiced audio is skipped; if no text remains, a part with at least one second of voice returns no text, any request fails or times out, or the take exceeds 20 MiB of PCM, the plugin falls back to Talkies. If a take is abandoned, the plugin drops queued segments and the remainder; a request already in flight may finish.
+
+The request is a standard multipart upload (`model`, `file`, `response_format=json`) and the plugin reads `text` from the JSON reply, so any server that implements the OpenAI transcription API works.
+
+**Measurements from one Speaches deployment, not expected performance:** a 6.625-second clip took 0.4–0.6 seconds warm and 23.7 seconds on the first request; a 59.625-second clip took about 1.7 seconds warm. The first request would have exceeded the default timeout. If cold loads cause repeated fallbacks, [Speaches can keep the STT model loaded](https://speaches.ai/configuration/#speaches.config.Config.stt_model_ttl) with `STT_MODEL_TTL=-1`, at the cost of keeping its memory allocated.
 
 ## Disclosure
 
 - **Talkies:** The plugin sends microphone frames by WebSocket to the configured Talkies server at `/v1/audio/transcriptions/stream`. For file transcription it reads the audio file supplied by Hermes and uploads it as multipart audio to `/v1/audio/transcriptions` on the same server. Talkies determines file codec and size support.
-- **Speaches (optional):** At Stop, the plugin sends the full take as a WAV to `/v1/audio/transcriptions` on the configured Speaches server. The PCM buffer is in memory; the plugin does not save this WAV to disk.
+- **Final-pass endpoint (optional):** The plugin sends WAV segments to `/v1/audio/transcriptions` on the configured server during recording and sends the remainder at Stop. It keeps the audio in memory and does not save WAVs to disk.
 - **Credentials:** Set `token_env` to a variable name. Hermes resolves the token from its secret scope; the plugin sends it only as a bearer header to the server it's for. Never put token values in the configuration or a URL.
 - **Telemetry:** The plugin sends no telemetry. It logs timing and outcomes locally without transcript text or credentials. It runs no shell commands; its workers are scoped to dictation sessions.
 

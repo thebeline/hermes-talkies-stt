@@ -17,7 +17,8 @@ from agent.transcription_provider import TranscriptionStreamSession
 from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import ClientConnection, connect
 
-from .final_pass import SAMPLE_RATE, FinalPass, PassResult, TakeAudio, log_take
+from .final_pass import FinalPass, PassResult, TakeAudio, log_take
+from .segmentation import SAMPLE_RATE
 from .settings import Settings, TalkiesError, failure, success
 from .transcript import Transcript, tail
 
@@ -201,7 +202,8 @@ class TalkiesStreamSession(TranscriptionStreamSession):
 
     def _abandon_audio(self) -> None:
         self._take.abandon()
-        log_take(self._take.size, PassResult("fallback:abandoned"), stop_to_text_s=0.0)
+        log_take(self._take.size, PassResult("fallback:abandoned"), stop_to_text_s=0.0,
+                 segments=self._take.segments, forced=self._take.forced)
 
     def _force_idle_cleanup(self) -> None:
         with self._lock:
@@ -259,14 +261,15 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             # Set the wire's end signal and launch the HTTP request in the same
             # transition. Neither waits for a result from the other.
             attempt = self._take.start(started, deadline)
-        result = attempt.wait() if isinstance(attempt, FinalPass) else attempt
+        result = attempt.wait(started) if isinstance(attempt, FinalPass) else attempt
         if result.text:
             self._bound_remaining_wire(deadline)
             final = success(result.text)
         else:
             final = self._wait_for_live(deadline)
         if not self._take.abandoned:
-            log_take(self._take.size, result, stop_to_text_s=monotonic() - started)
+            log_take(self._take.size, result, stop_to_text_s=monotonic() - started,
+                     segments=self._take.segments, forced=self._take.forced)
         return final
 
     def _bound_remaining_wire(self, deadline: float) -> None:
@@ -379,7 +382,11 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             if kind in ("partial", "endpoint", "final"):
                 transcript.apply(event)
                 with self._lock:
-                    self._partial = transcript.hypothesis
+                    hypothesis = transcript.hypothesis
+                    if hypothesis != self._partial:
+                        self._partial = hypothesis
+                        if self._deadline is None:
+                            self._take.update_text(hypothesis)
                     if kind == "partial":
                         self._partial_count += 1
                         if self._first_partial_s is None and self._partial:
