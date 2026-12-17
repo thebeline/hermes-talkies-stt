@@ -1,4 +1,4 @@
-"""Bounded take buffering, WAV encoding, and serial final-pass requests."""
+"""Bounded take buffering, WAV encoding, and serial OpenAI-compatible final-pass requests."""
 
 from __future__ import annotations
 
