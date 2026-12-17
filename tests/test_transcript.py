@@ -94,13 +94,56 @@ def test_recorded_nemotron_partials_include_the_pending_word() -> None:
     assert transcript.text == transcript.hypothesis == "After early"
 
 
-def test_delta_preview_requires_a_matching_word_prefix_and_resets_at_endpoint() -> None:
+@pytest.mark.parametrize(
+    ("chunks", "confirmed", "next_word"),
+    [
+        ([("<en-us> interesting uh", ["interesting"]), ("showing", ["uh"]),
+          ("those", ["showing"]), ("last", ["those"])], "interesting uh showing those", "last"),
+        ([("<en-us> shows some", ["shows"]), ("weird things", ["some", "weird"]),
+          ("at the end", ["things", "at", "the"]), ("but", ["end"])], "shows some weird things at the end", "but"),
+        ([("<en-us> but it", ["but"]), ("does seem to up", ["it", "does", "seem", "to"]),
+          ("date", []), ("the", ["update"]), ("um", ["the"])], "but it does seem to update the", "um"),
+        ([("<en-us> that one", ["that"]), ("just uh fixed", ["one", "just", "uh"]),
+          ("itself and that", ["fixed", "itself", "and"]), ("was good", ["that", "was"])],
+         "that one just uh fixed itself and that was", "good"),
+    ],
+    ids=["showing-those", "at-the-end", "update-the", "that-was"],
+)
+def test_delta_preview_does_not_repeat_confirmed_words_when_text_drifts(
+    chunks: list[tuple[str, list[str]]], confirmed: str, next_word: str,
+) -> None:
+    # Source-shaped replays, not wire captures: Talkies filters language-tag
+    # records but can keep the same tag inside a delta if speech follows it.
     transcript = Transcript("delta")
-    transcript.apply({"type": "partial", "text": "aFTER ear", "words": [{"word": "After"}]})
+    for delta, words in chunks:
+        transcript.apply({"type": "partial", "text": delta, "words": [{"word": word} for word in words]})
+    assert transcript.text == confirmed
+    assert transcript.hypothesis == f"{confirmed} {next_word}"
+    transcript.apply({"type": "final", "text": "", "words": [{"word": next_word}]})
+    assert transcript.hypothesis == transcript.text == f"{confirmed} {next_word}"
+
+
+def test_delta_preview_omits_unaligned_text_after_endpoint() -> None:
+    transcript = Transcript("delta")
+    transcript.apply({"type": "partial", "text": "first", "words": []})
+    transcript.apply({"type": "endpoint", "text": ".", "words": []})
+    # Native endpoints don't flush word records; the next update can drain
+    # a word whose text belonged to the previous preview buffer.
+    transcript.apply({"type": "partial", "text": "second understanding",
+                      "words": [{"word": "first."}, {"word": "second"}]})
+    assert transcript.hypothesis == "first. second"
+
+
+def test_delta_preview_keeps_pending_words_when_punctuation_differs() -> None:
+    transcript = Transcript("delta")
+    transcript.apply({"type": "partial", "text": "aFTERear", "words": [{"word": "After", "start": 0.64, "end": 0.88}]})
     assert transcript.hypothesis == "After ear"
-    transcript.apply({"type": "partial", "text": "ly nightfall", "words": [{"word": "early,"}]})
-    assert transcript.hypothesis == "After early,"
-    transcript.apply({"type": "endpoint", "text": "", "words": []})
+    transcript.apply({"type": "partial", "text": "lynight", "words": [{"word": "early,", "start": 1.04, "end": 1.36}]})
+    assert transcript.hypothesis == "After early, night"
+    transcript.apply({"type": "partial", "text": "fall", "words": []})
+    assert transcript.hypothesis == "After early, nightfall"
+    transcript.apply({"type": "endpoint", "text": ".", "words": [{"word": "nightfall.", "start": 1.52, "end": 1.84}]})
     transcript.apply({"type": "partial", "text": "then", "words": []})
-    assert transcript.hypothesis == "After early, then"
-    assert transcript.text == "After early,"
+    assert transcript.hypothesis == "After early, nightfall. then"
+    transcript.apply({"type": "final", "text": "", "words": [{"word": "then", "start": 2.28, "end": 2.48}]})
+    assert transcript.hypothesis == transcript.text == "After early, nightfall. then"

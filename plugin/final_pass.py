@@ -36,6 +36,14 @@ class _Part:
     pcm: bytearray
     voiced_bytes: int
     cut: Cut | None = None
+    live_words: int = 0
+
+
+@dataclass(frozen=True)
+class SegmentPreview:
+    text: str
+    cut_seconds: float
+    live_words: int
 
 
 _FIRST_WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
@@ -103,6 +111,7 @@ class FinalPass:
         self._ready: Condition = Condition()
         self._pending: deque[_Part] = deque()
         self._result: Future[PassResult] = Future()
+        self._preview: SegmentPreview | None = None
         self._deadline: float | None = None
         self._closed: bool = False
         try:
@@ -127,7 +136,14 @@ class FinalPass:
         with self._ready:
             self._closed = True
             self._pending.clear()
+            self._preview = None
             self._ready.notify()
+
+    @property
+    def preview(self) -> SegmentPreview | None:
+        # The request worker releases this lock before encoding WAVs or doing I/O.
+        with self._ready:
+            return self._preview
 
     def wait(self, started: float) -> PassResult:
         deadline = self._deadline
@@ -145,6 +161,8 @@ class FinalPass:
                 result = PassResult("fallback:timeout")
             self._closed = True
             self._pending.clear()
+            if not result.text:
+                self._preview = None
             self._result.set_result(result)
 
     def _next_request(self) -> tuple[_Part, float] | None:
@@ -165,6 +183,7 @@ class FinalPass:
             result = self._transcribe(part.pcm, deadline)
             if not result.text:
                 if result.outcome == "fallback:empty_text" and part.voiced_bytes < PCM_BYTES_PER_S:
+                    self._publish_preview(part, " ".join(texts))
                     continue
                 self._complete(result)
                 return
@@ -172,7 +191,14 @@ class FinalPass:
                 texts[-1] = _repair_join(texts[-1], result.text, previous_cut)
             texts.append(result.text)
             previous_cut = part.cut
+            self._publish_preview(part, " ".join(texts))
         self._complete(PassResult("used", normalize(" ".join(texts))) if texts else PassResult("fallback:empty_text"))
+
+    def _publish_preview(self, part: _Part, text: str) -> None:
+        if part.cut is not None:
+            with self._ready:
+                if not self._closed:
+                    self._preview = SegmentPreview(text, part.cut.end / PCM_BYTES_PER_S, part.live_words)
 
     def _transcribe(self, pcm: bytearray, deadline: float) -> PassResult:
         text = ""
@@ -205,6 +231,7 @@ class TakeAudio:
         self._pcm: bytearray | None = bytearray() if settings is not None else None
         self._segmentation: Segmentation | None = Segmentation(settings) if settings is not None else None
         self._pass: FinalPass | None = None
+        self._live_words: int = 0
         self.size: int = 0
         self.segments: int = 0
         self.forced: int = 0
@@ -213,6 +240,10 @@ class TakeAudio:
     @property
     def can_collect(self) -> bool:
         return self._settings is not None and not self.abandoned
+
+    @property
+    def preview(self) -> SegmentPreview | None:
+        return self._pass.preview if self._pass is not None else None
 
     def append(self, chunk: bytes) -> None:
         self.size += len(chunk)
@@ -226,6 +257,7 @@ class TakeAudio:
 
     def update_text(self, hypothesis: str) -> None:
         if self._segmentation is not None and self._pcm is not None:
+            self._live_words = len(hypothesis.split())
             self._segmentation.update_text(hypothesis)
             self._submit_cuts()
 
@@ -240,7 +272,7 @@ class TakeAudio:
             return
         while (cut := segmentation.advance(pcm)) is not None:
             if cut.voiced_bytes:
-                self._worker(settings).submit(_Part(pcm[:cut.size], cut.voiced_bytes, cut))
+                self._worker(settings).submit(_Part(pcm[:cut.size], cut.voiced_bytes, cut, self._live_words))
                 self.segments += 1
             del pcm[:cut.size]
             self.forced += cut.kind == "forced"

@@ -4,7 +4,7 @@
 
 ![Talkies STT for Hermes Agent](docs/banner.png)
 
-`talkies-stt` adds the `talkies` speech-to-text provider to [Hermes Agent](https://hermesagent.com/). Hermes streams microphone audio to your Talkies server and shows the transcript as you speak. An optional OpenAI-compatible endpoint can refine the finished dictation and handle audio files, including voice messages.
+`talkies-stt` adds the `talkies` speech-to-text provider to [Hermes Agent](https://hermesagent.com/). Hermes streams microphone audio to your Talkies server and shows the transcript as you speak, including unfinished words when Talkies sends them. An optional OpenAI-compatible endpoint can refine the live preview and the finished dictation, and handle audio files, including voice messages.
 
 ## Requirements
 
@@ -67,7 +67,7 @@ Settings below are relative to `stt.talkies` unless noted otherwise.
 | `partial_mode` | `auto` (default) uses `delta` for Nemotron and `snapshot` for Sherpa and other models. Override if your model emits a different partial format. |
 | `partial_tail_words` | Defaults to `0` (0–1000), sending the full live hypothesis to Hermes's native dictation renderer. A positive value shows only the last N words, prefixed `… ` when truncated. The final transcript is not clipped. |
 | `stt.language` | Hermes language hint; the plugin sends `en` if Hermes does not supply a hint. Vocabulary prompts are not supported. |
-| `final_pass.enabled` | Defaults to `false`. Enables the final pass for finished dictation and tries the same endpoint first for file transcription. Live partial text still comes from Talkies. |
+| `final_pass.enabled` | Defaults to `false`. Refines completed segments in the live preview and the final dictation text, and is tried first for file transcription. Live text after the last completed segment still comes from Talkies. |
 | `final_pass.url` | Required when enabled. An `https://` origin with no path, query, fragment, or credentials; the plugin posts to `/v1/audio/transcriptions` on it. |
 | `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. This is a Speaches model id; set the id your endpoint serves. |
 | `final_pass.token_env` | Optional environment variable name for the endpoint's bearer token. Omit to send no auth header. |
@@ -81,6 +81,8 @@ Settings below are relative to `stt.talkies` unless noted otherwise.
 While you record, a live hypothesis ending in `.`, `?`, or `!` can trigger a cut only if it arrives during the quiet run and the segment and pause meet their minimum durations. At the maximum segment duration, the plugin cuts without requiring punctuation: it uses the longest qualifying pause that already ended after the minimum, or the next qualifying pause if there isn't one. Cuts land at the midpoint of the pause, never during speech. The plugin sends parts to the final-pass endpoint in order, one at a time, with the remainder sent at Stop. Silent parts are skipped, including a silent tail.
 
 When joining non-empty results, the plugin keeps existing terminal punctuation and otherwise restores the live mark at a sentence cut or adds a period at a forced cut before an uppercase word other than `I`, `I'm`, `I'll`, `I'd`, or `I've`.
+
+As each segment finishes, the preview shows the joined final-pass text followed by Talkies' live text after the cut. The plugin uses word timestamps when available and otherwise splits at the live word count recorded at the cut. Skipped segments add no text. If a segment fails, the preview goes back to Talkies-only text. `partial_tail_words` applies after the preview is assembled.
 
 The plugin can use the joined result even if Talkies didn't finalize. An empty reply from a part with less than one second of voiced audio is skipped; if no text remains, a part with at least one second of voice returns no text, any request fails or times out, or the take exceeds 20 MiB of PCM, the plugin falls back to Talkies. If a take is abandoned, the plugin drops queued segments and the remainder; a request already in flight may finish.
 
