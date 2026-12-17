@@ -19,6 +19,7 @@ _QUIET_MEAN_SQUARE = 160 ** 2  # About -46 dBFS RMS.
 @dataclass(frozen=True)
 class Cut:
     size: int
+    end: int  # PCM byte offset from the start of the take.
     voiced_bytes: int
     kind: Literal["sentence", "forced"]
     mark: str = ""
@@ -102,7 +103,7 @@ class Segmentation:
 
     def _use_pause(self, pause: _Pause, *, mark: str = "") -> Cut:
         midpoint = pause.end - pause.size // 2
-        cut = Cut(midpoint - self._part_start, pause.voiced_bytes - self._part_voiced_start,
+        cut = Cut(midpoint - self._part_start, midpoint, pause.voiced_bytes - self._part_voiced_start,
                   "sentence" if mark else "forced", mark)
         self._part_start = midpoint
         self._part_voiced_start = pause.voiced_bytes

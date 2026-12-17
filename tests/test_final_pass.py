@@ -47,7 +47,8 @@ def speaches() -> Iterator[tuple[str, dict[str, Any], Event, Event]]:
             state["request"] = request
             state["uploads"].put(request[2]["file"])
             requested.set()
-            if not respond.wait(3):
+            gate = state["response_gates"][index] if "response_gates" in state else respond
+            if not gate.wait(3):
                 return
             status, text = state["responses"][index] if "responses" in state else (state["status"], state["text"])
             payload = json.dumps({"text": text}).encode()
@@ -285,10 +286,100 @@ def push_stage(session: TalkiesStreamSession, stage: tuple[bytes, str]) -> None:
     pcm, text = stage
     session.push_audio(pcm[:137])
     session.push_audio(pcm[137:])
+    assert_preview(session, text)
+
+
+def assert_preview(session: TalkiesStreamSession, text: str) -> None:
     deadline = monotonic() + 2
     while session.partial_transcript() != text and monotonic() < deadline:
         sleep(0.005)
     assert session.partial_transcript() == text
+
+
+@pytest.mark.parametrize("case", ["timestamps", "no-words", "tail-limit", "segment-error", "skip-empty"])
+def test_completed_segments_replace_live_preview_mid_take(
+    case: str, speaches: tuple[str, dict[str, Any], Event, Event],
+) -> None:
+    url, state, _, _ = speaches
+    timed = case != "no-words"
+    limit = 4 if case == "tail-limit" else 0
+    gates = [Event(), Event(), Event()]
+    state["response_gates"] = gates
+    second_result = {"segment-error": (500, "Do not use"), "skip-empty": (200, "")}.get(case, (200, "Second result"))
+    state["responses"] = [(200, "Refined start"), second_result, (200, "Third result.")]
+    uploads: Queue[bytes] = state["uploads"]
+    stages = [tone(600) + quiet(200) + tone(200), tone(200), tone(200) + quiet(100), tone(200)]
+    live = ["Draft start Later ta" if timed else "Draft start", "Draft start Later tail",
+            "Draft start Later tail!", "Draft start Later tail! Stay here"]
+
+    def delta(kind: str, text: str, *words: tuple[str, float, float]) -> dict[str, object]:
+        return {"type": kind, "text": text,
+                "words": [{"word": word, "start": start, "end": end} for word, start, end in words]}
+
+    events = [
+        delta("partial", "DraftstartLaterta", ("Draft", 0.03, 0.21), ("start", 0.24, 0.59), ("Later", 0.82, 0.97)),
+        delta("partial", "il"),
+        delta("endpoint", "!", ("tail!", 0.98, 1.24)),
+        delta("partial", "Stayhere", ("Stay", 1.52, 1.58)),
+        delta("final", "", ("here", 1.61, 1.69)),
+    ] if timed else [delta("partial", text) for text in live] + [delta("final", live[-1])]
+
+    def talkies(ws: ServerConnection) -> None:
+        assert json.loads(ws.recv(timeout=3))["word_timestamps"] is True
+        ws.send('{"type":"ready"}')
+        for pcm, event in zip(stages, events[:-1], strict=True):
+            received = bytearray()
+            while len(received) < len(pcm):
+                frame = ws.recv(timeout=3)
+                assert isinstance(frame, bytes)
+                received.extend(frame)
+            assert received == pcm
+            ws.send(json.dumps(event))
+        assert json.loads(ws.recv(timeout=3)) == {"type": "end"}
+        ws.send(json.dumps(events[-1]))
+        ws.send('{"type":"stats","canceled":false}')
+
+    with talkies_wire(talkies) as ws_url:
+        settings = FinalPassSettings(url, MODEL, "", 3, 0.4, 1.2, 100)
+        session = TalkiesStreamSession(
+            Settings(ws_url, "", "test", "dummy-token", 0, 10, "delta" if timed else "snapshot", limit, settings), "en",
+        )
+        remaining = iter(stages)
+        try:
+            push_stage(session, (next(remaining), live[0]))
+            # The forced cut goes back to 0.70 s. In delta mode "Later" was
+            # already confirmed at the cut but falls *after* it in the audio.
+            push_stage(session, (next(remaining), live[1]))
+            assert read_upload(uploads) == tone(600) + quiet(100)
+            gates[0].set()
+            assert_preview(session, "Refined start Later tail")
+
+            session.push_audio(next(remaining))
+            assert read_upload(uploads) == quiet(100) + tone(600) + quiet(50)
+            session.push_audio(next(remaining))
+            assert_preview(session, "… Later tail! Stay here" if limit else "Refined start Later tail! Stay here")
+            gates[1].set()
+            expected = {
+                "segment-error": live[-1],
+                "skip-empty": "Refined start Stay here",
+                "tail-limit": "… Second result Stay here",
+            }.get(case, "Refined start. Second result Stay here")
+            assert_preview(session, expected)
+            gates[2].set()
+            final = {
+                "segment-error": live[-1],
+                "skip-empty": "Refined start. Third result.",
+            }.get(case, "Refined start. Second result! Third result.")
+            assert session.finalize()["transcript"] == final
+            if case != "segment-error":
+                assert read_upload(uploads) == quiet(50) + stages[3]
+            assert uploads.empty()
+        finally:
+            for gate in gates:
+                gate.set()
+            for pcm in remaining:
+                session.push_audio(pcm)
+            session.finalize()
 
 
 def test_punctuated_pauses_upload_before_stop_in_order_without_losing_pcm(
@@ -344,7 +435,8 @@ def test_take_only_cuts_at_qualified_pauses(
 ) -> None:
     url, state, _, respond = speaches
     uploads: Queue[bytes] = state["uploads"]
-    respond.set()
+    if case != "max_then_pause":
+        respond.set()
     before_max = tone(500) + quiet(80)
     cross_max = tone(800, 4100)
     stages = [(tone(100) + quiet(100), "Short.")] if case == "short" else [
@@ -365,6 +457,7 @@ def test_take_only_cuts_at_qualified_pauses(
                     assert read_upload(uploads) == before_max + cross_max + quiet(50)
                 finally:
                     push_stage(session, stages[3])
+                respond.set()
                 assert session.finalize()["transcript"] == "First part and the remainder"
                 assert read_upload(uploads) == quiet(50) + stages[3][0]
                 assert "outcome=used segments=2 forced=1" in caplog.text
@@ -373,6 +466,7 @@ def test_take_only_cuts_at_qualified_pauses(
                 assert read_upload(uploads) == b"".join(pcm for pcm, _ in stages)
             assert uploads.empty()
         finally:
+            respond.set()
             session.finalize()
 
 
@@ -395,7 +489,7 @@ def test_segmented_take_uses_only_live_text_on_fallback(
     ]
     if case == "stop_budget":
         monkeypatch.setattr("plugin.stream._FINALIZE_TIMEOUT", 0.4)
-    elif case not in ("audio_limit", "segment_timeout"):
+    elif case == "segment_error":
         respond.set()
     if case == "audio_limit":
         # The tail alone is within the cap, but the cumulative size is not.
@@ -408,6 +502,8 @@ def test_segmented_take_uses_only_live_text_on_fallback(
             assert read_upload(uploads) == tone(600) + quiet(50)
         finally:
             push_stage(session, stages[1])
+        if case in ("tail_error", "tail_empty"):
+            respond.set()
         started = monotonic()
         try:
             assert session.finalize()["transcript"] == "LIVE FALLBACK"

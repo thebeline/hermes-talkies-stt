@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import chain
 from unicodedata import category
 
 from .settings import PartialMode
@@ -29,7 +30,9 @@ class Transcript:
     def __init__(self, mode: PartialMode) -> None:
         self._mode: PartialMode = mode
         self._committed: list[str] = []
+        self._committed_ends: list[float | None] = []
         self._current: str = ""
+        self._current_ends: list[float | None] = []
         self._fragments: str = ""
 
     @property
@@ -47,30 +50,60 @@ class Transcript:
                 return f"{text} {pending}" if text else pending
         return text
 
+    def after_cut(self, hypothesis: str, seconds: float, fallback_words: int) -> str:
+        """Split the live hypothesis on the take's clock, keeping words that cross the cut."""
+        # Every timestamp constrains the split. For words without a timestamp
+        # (including the unfinished delta), use the count captured at the cut.
+        split = fallback_words
+        for index, end in enumerate(chain(self._committed_ends, self._current_ends)):
+            if end is None:
+                continue
+            if end > seconds:
+                split = min(split, index)
+                break
+            split = max(split, index + 1)
+        return " ".join(hypothesis.split()[split:])
+
     def apply(self, event: dict[str, object]) -> None:
         kind = event.get("type")
         if kind not in ("partial", "endpoint", "final"):
             return
         raw = event.get("text")
         text = normalize(raw) if isinstance(raw, str) else ""
+        records = event.get("words")
+        words: list[str] = []
+        ends: list[float | None] = []
+        if isinstance(records, list):
+            for record in records:
+                parts = _word_text(record).split()
+                if parts:
+                    words.extend(parts)
+                    ends.extend([_word_end(record)] * len(parts))
         if self._mode == "snapshot":
             self._current = text
+            count = len(text.split())
+            # Snapshot text is authoritative. Use metadata only if its words
+            # line up one-to-one with the words in the displayed snapshot.
+            self._current_ends = ends if len(ends) == count else [None] * count
         else:
             if kind == "partial":
                 # Talkies strips spaces even when a delta begins mid-word.
                 # Keep fragments only for display; word records drive assembly.
                 self._fragments += text.replace(" ", "")
-            words = event.get("words")
-            if isinstance(words, list):
-                text = " ".join(_word_text(word) for word in words).strip()
-                text = normalize(text)
+            if isinstance(records, list):
+                text = " ".join(words)
+            else:
+                ends = [None] * len(text.split())
             # A compatible text-only delta server may omit the words field entirely.
             if text:
                 self._current = " ".join(filter(None, (self._current, text)))
+                self._current_ends.extend(ends)
         if kind != "partial":
             if self._current:
                 self._committed.append(self._current)
+                self._committed_ends.extend(self._current_ends)
             self._current = ""
+            self._current_ends.clear()
             self._fragments = ""
 
 
@@ -91,3 +124,11 @@ def _pending_delta(fragments: str, complete: str) -> str:
 def _word_text(record: object) -> str:
     word = record.get("word") if isinstance(record, dict) else None
     return word if isinstance(word, str) else ""
+
+
+def _word_end(record: object) -> float | None:
+    if isinstance(record, dict):
+        start, end = record.get("start"), record.get("end")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)) and 0 <= start <= end < float("inf"):
+            return end
+    return None

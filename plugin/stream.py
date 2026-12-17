@@ -101,7 +101,7 @@ def _open_wire(settings: Settings, language: str) -> ClientConnection:
         ws.send(json.dumps({
             "type": "start", "model": settings.model, "encoding": "pcm_s16le",
             "sample_rate": SAMPLE_RATE, "channels": 1, "language": language,
-            "interim_results": True, "word_timestamps": settings.mode == "delta",
+            "interim_results": True, "word_timestamps": settings.mode == "delta" or settings.final_pass is not None,
         }))
         if _event(ws.recv(timeout=_OPEN_TIMEOUT))["type"] != "ready":
             raise TalkiesError("Talkies did not acknowledge the stream start")
@@ -149,6 +149,7 @@ class TalkiesStreamSession(TranscriptionStreamSession):
         self._stop_error: str | None = None
         self._result: dict[str, Any] = {}
         self._partial: str = ""
+        self._transcript: Transcript = Transcript(settings.mode)
         self._watchdog: Timer | None = None
         self._worker: Thread | None = None
         self._ws: ClientConnection | None = None
@@ -175,7 +176,7 @@ class TalkiesStreamSession(TranscriptionStreamSession):
         self._open_s = self._opened_at - opening
         self._ws = ws
         self._last_audio = self._opened_at
-        self._worker = Thread(target=self._run, args=(ws, Transcript(settings.mode)),
+        self._worker = Thread(target=self._run, args=(ws,),
                               name="talkies-stt-stream", daemon=True)
         try:
             self._arm_watchdog()
@@ -243,7 +244,11 @@ class TalkiesStreamSession(TranscriptionStreamSession):
 
     def partial_transcript(self) -> str:
         with self._lock:
-            return tail(self._partial, self._tail_words)
+            hypothesis = self._partial
+            if (preview := self._take.preview) is not None:
+                live = self._transcript.after_cut(hypothesis, preview.cut_seconds, preview.live_words)
+                hypothesis = " ".join(filter(None, (preview.text, live)))
+        return tail(hypothesis, self._tail_words)
 
     def finalize(self) -> dict[str, Any]:
         with self._finalize_lock:
@@ -332,13 +337,13 @@ class TalkiesStreamSession(TranscriptionStreamSession):
                 raise TalkiesError("Live audio ends with an incomplete PCM16 sample")
             return None, ending
 
-    def _run(self, ws: ClientConnection, transcript: Transcript) -> None:
+    def _run(self, ws: ClientConnection) -> None:
         result: dict[str, Any] | None = None
         try:
             # Do not let transport exceptions escape the thread with request details.
             with suppress(Exception):
                 try:
-                    result = success(self._exchange(ws, transcript))
+                    result = success(self._exchange(ws))
                 except TalkiesError as exc:
                     result = failure(str(exc))
         finally:
@@ -350,7 +355,8 @@ class TalkiesStreamSession(TranscriptionStreamSession):
             finally:
                 self._complete(result)
 
-    def _exchange(self, ws: ClientConnection, transcript: Transcript) -> str:
+    def _exchange(self, ws: ClientConnection) -> str:
+        transcript = self._transcript
         end_sent = final_seen = False
         zeros_sent = 0
         while True:
@@ -380,8 +386,8 @@ class TalkiesStreamSession(TranscriptionStreamSession):
                     raise TalkiesError("Talkies sent an unexpected final transcript")
                 final_seen = True
             if kind in ("partial", "endpoint", "final"):
-                transcript.apply(event)
                 with self._lock:
+                    transcript.apply(event)
                     hypothesis = transcript.hypothesis
                     if hypothesis != self._partial:
                         self._partial = hypothesis
