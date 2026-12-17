@@ -146,7 +146,7 @@ def test_final_pass_rejects_invalid_config_safely(
     assert "dummy-secret" not in str(rejected.value)
 
 
-@pytest.mark.parametrize("field", ["segment_min_s", "segment_max_s", "segment_pause_ms"])
+@pytest.mark.parametrize("field", ["segment_min_s", "segment_max_s", "min_silence_ms"])
 @pytest.mark.parametrize("value", ["true", "0", "-1", ".inf", ".nan", "'700'", "null"])
 def test_final_pass_rejects_invalid_segment_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str,
@@ -179,14 +179,17 @@ def test_final_pass_opt_in_and_default_settings(tmp_path: Path, monkeypatch: pyt
     assert final_pass.url == "https://example.test/v1/audio/transcriptions"
     assert final_pass.model == "istupakov/parakeet-tdt-0.6b-v2-onnx"
     assert final_pass.timeout_s == 6
-    assert (final_pass.segment_min_s, final_pass.segment_max_s, final_pass.segment_pause_ms) == (45, 90, 700)
+    assert (final_pass.segment_min_s, final_pass.segment_max_s) == (15, 30)
+    assert final_pass.min_silence_ms == 500
     assert final_pass.auth_headers == {}
     monkeypatch.setenv("TEST_SPEACHES_TOKEN", "dummy-speaches-token")
     _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://example.test\n"
-                                      "      token_env: TEST_SPEACHES_TOKEN\n      timeout_s: 1.25\n")
+                                      "      token_env: TEST_SPEACHES_TOKEN\n      timeout_s: 1.25\n"
+                                      "      min_silence_ms: 640\n")
     final_pass = load_settings().final_pass
     assert final_pass is not None
     assert final_pass.timeout_s == 1.25
+    assert final_pass.min_silence_ms == 640
     assert final_pass.auth_headers == {"Authorization": "Bearer dummy-speaches-token"}
     assert "dummy-speaches-token" not in repr(final_pass)
 

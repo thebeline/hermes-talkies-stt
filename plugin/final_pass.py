@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import wave
 from collections import deque
 from concurrent.futures import Future
@@ -15,7 +16,7 @@ from typing import BinaryIO
 
 import httpx
 
-from .segmentation import SAMPLE_BYTES, SAMPLE_RATE, Segmentation
+from .segmentation import PCM_BYTES_PER_S, SAMPLE_BYTES, SAMPLE_RATE, Cut, Segmentation
 from .settings import FinalPassSettings
 from .transcript import normalize
 
@@ -30,9 +31,32 @@ class PassResult:
     duration_s: float = 0.0
 
 
-def log_take(size: int, result: PassResult, *, stop_to_text_s: float, segments: int) -> None:
-    _LOG.info("Talkies final pass audio_s=%.3f pass_s=%.3f stop_to_text_s=%.3f outcome=%s segments=%d",
-              size / (SAMPLE_RATE * SAMPLE_BYTES), result.duration_s, stop_to_text_s, result.outcome, segments)
+@dataclass(frozen=True)
+class _Part:
+    pcm: bytearray
+    voiced_bytes: int
+    cut: Cut | None = None
+
+
+_FIRST_WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+_FIRST_PERSON = {"I", "I'm", "I'll", "I'd", "I've"}
+
+
+def _repair_join(previous: str, following: str, cut: Cut) -> str:
+    if previous.rstrip("\"')]").endswith((".", "?", "!")):
+        return previous
+    if cut.kind == "sentence":
+        return previous.rstrip(",;:") + cut.mark
+    if following[0].isupper():
+        word = _FIRST_WORD.match(following)
+        if word and word[0].replace("’", "'") not in _FIRST_PERSON:
+            return previous.rstrip(",;:") + "."
+    return previous
+
+
+def log_take(size: int, result: PassResult, *, stop_to_text_s: float, segments: int, forced: int) -> None:
+    _LOG.info("Talkies final pass audio_s=%.3f pass_s=%.3f stop_to_text_s=%.3f outcome=%s segments=%d forced=%d",
+              size / PCM_BYTES_PER_S, result.duration_s, stop_to_text_s, result.outcome, segments, forced)
 
 
 def pcm_wav(pcm: bytes | bytearray) -> BytesIO:
@@ -71,7 +95,7 @@ class FinalPass:
     def __init__(self, settings: FinalPassSettings) -> None:
         self._settings: FinalPassSettings = settings
         self._ready: Condition = Condition()
-        self._pending: deque[bytearray] = deque()
+        self._pending: deque[_Part] = deque()
         self._result: Future[PassResult] = Future()
         self._deadline: float | None = None
         self._closed: bool = False
@@ -80,16 +104,16 @@ class FinalPass:
         except RuntimeError:
             self._complete(PassResult("fallback:worker_error"))
 
-    def submit(self, pcm: bytearray) -> None:
+    def submit(self, part: _Part) -> None:
         with self._ready:
             if not self._closed:
-                self._pending.append(pcm)
+                self._pending.append(part)
                 self._ready.notify()
 
-    def finish(self, pcm: bytearray, deadline: float) -> None:
+    def finish(self, tail: _Part | None, deadline: float) -> None:
         with self._ready:
-            if not self._closed:
-                self._pending.append(pcm)
+            if not self._closed and tail is not None:
+                self._pending.append(tail)
             self._deadline = deadline
             self._ready.notify()
 
@@ -117,7 +141,7 @@ class FinalPass:
             self._pending.clear()
             self._result.set_result(result)
 
-    def _next_request(self) -> tuple[bytearray, float] | None:
+    def _next_request(self) -> tuple[_Part, float] | None:
         with self._ready:
             self._ready.wait_for(lambda: self._closed or bool(self._pending) or self._deadline is not None)
             if self._closed or not self._pending:
@@ -128,14 +152,21 @@ class FinalPass:
             return self._pending.popleft(), deadline
 
     def _run(self) -> None:
-        parts: list[str] = []
+        texts: list[str] = []
+        previous_cut: Cut | None = None
         while (request := self._next_request()) is not None:
-            result = self._transcribe(*request)
+            part, deadline = request
+            result = self._transcribe(part.pcm, deadline)
             if not result.text:
+                if result.outcome == "fallback:empty_text" and part.voiced_bytes < PCM_BYTES_PER_S:
+                    continue
                 self._complete(result)
                 return
-            parts.append(result.text)
-        self._complete(PassResult("used", normalize(" ".join(parts))))
+            if previous_cut is not None:
+                texts[-1] = _repair_join(texts[-1], result.text, previous_cut)
+            texts.append(result.text)
+            previous_cut = part.cut
+        self._complete(PassResult("used", normalize(" ".join(texts))) if texts else PassResult("fallback:empty_text"))
 
     def _transcribe(self, pcm: bytearray, deadline: float) -> PassResult:
         text = ""
@@ -170,6 +201,7 @@ class TakeAudio:
         self._pass: FinalPass | None = None
         self.size: int = 0
         self.segments: int = 0
+        self.forced: int = 0
         self.abandoned: bool = False
 
     @property
@@ -201,13 +233,15 @@ class TakeAudio:
         if pcm is None or segmentation is None or settings is None:
             return
         while (cut := segmentation.advance(pcm)) is not None:
-            segment = pcm[:cut]
-            del pcm[:cut]
-            self._worker(settings).submit(segment)
-            self.segments += 1
+            if cut.voiced_bytes:
+                self._worker(settings).submit(_Part(pcm[:cut.size], cut.voiced_bytes, cut))
+                self.segments += 1
+            del pcm[:cut.size]
+            self.forced += cut.kind == "forced"
 
     def _discard(self) -> None:
         self._pcm = None
+        self._segmentation = None
         if self._pass is not None:
             self._pass.abort()
             self._pass = None
@@ -218,20 +252,23 @@ class TakeAudio:
 
     def start(self, started: float, deadline: float) -> FinalPass | PassResult:
         pcm, self._pcm = self._pcm, None
+        segmentation, self._segmentation = self._segmentation, None
         if self.abandoned:
             return PassResult("fallback:abandoned")
         if self._settings is None:
             return PassResult("fallback:disabled")
-        if pcm is None:
+        if pcm is None or segmentation is None:
             return PassResult("fallback:audio_limit")
-        if not pcm:
-            return PassResult("fallback:empty_audio")
         if len(pcm) % SAMPLE_BYTES:
             self._discard()
             return PassResult("fallback:incomplete_sample")
+        voiced = segmentation.tail_voiced_bytes(pcm)
         if self.segments == 0:
+            if not voiced:
+                return PassResult("fallback:empty_audio")
             deadline = min(deadline, started + self._settings.timeout_s)
         worker = self._worker(self._settings)
-        worker.finish(pcm, deadline)
-        self.segments += 1  # Count the tail, even if an earlier segment fails first.
+        tail = _Part(pcm, voiced) if voiced else None
+        worker.finish(tail, deadline)
+        self.segments += tail is not None  # Count queued parts, even if an earlier request fails first.
         return worker

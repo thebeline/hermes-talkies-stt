@@ -72,15 +72,17 @@ Settings below are relative to `stt.talkies` unless noted otherwise.
 | `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. This is a Speaches model id; set the id your endpoint serves. |
 | `final_pass.token_env` | Optional environment variable name for the endpoint's bearer token. Omit to send no auth header. |
 | `final_pass.timeout_s` | Positive finite number, defaults to `6`. Timeout per request. At Stop, the tail and any outstanding requests share the plugin's 18-second finalize budget, so values above 18 cannot extend the wait. |
-| `final_pass.segment_min_s` | Positive finite number, defaults to `45`. Minimum elapsed audio in the current segment before a sentence boundary can trigger a cut. Not a disable switch. |
-| `final_pass.segment_max_s` | Positive finite number, defaults to `90` and must be at least `segment_min_s`. Once reached, the plugin can cut at a pause without sentence punctuation. |
-| `final_pass.segment_pause_ms` | Positive finite number, defaults to `700`. Minimum time the audio must stay quiet before the plugin can cut. |
+| `final_pass.segment_min_s` | Positive finite number, defaults to `15`. Minimum elapsed audio (including silence) in the current segment before a sentence boundary can trigger a cut. Not a disable switch. |
+| `final_pass.segment_max_s` | Positive finite number, defaults to `30` and must be at least `segment_min_s`. Once reached, the plugin can cut at a pause without sentence punctuation. |
+| `final_pass.min_silence_ms` | Positive finite number, defaults to `500`. Minimum time the audio must stay quiet before the plugin can cut. |
 
 ### Optional final pass
 
-While you record, the plugin looks for a quiet pause after the minimum segment duration when the live text ends in `.`, `?`, or `!`. After the maximum duration it no longer requires punctuation, but still waits for a pause. It cuts in the middle of the quiet audio and sends each segment to the final-pass endpoint in order, one at a time. At Stop it sends the remaining audio; a short take is sent in one request at Stop.
+While you record, a live hypothesis ending in `.`, `?`, or `!` can trigger a cut only if it arrives during the quiet run and the segment and pause meet their minimum durations. At the maximum segment duration, the plugin cuts without requiring punctuation: it uses the longest qualifying pause that already ended after the minimum, or the next qualifying pause if there isn't one. Cuts land at the midpoint of the pause, never during speech. The plugin sends parts to the final-pass endpoint in order, one at a time, with the remainder sent at Stop. Silent parts are skipped, including a silent tail.
 
-If all parts return non-empty text in time, the plugin joins them in order and uses the result even if Talkies didn't finalize. If any part fails, times out or returns no text, or the take exceeds 20 MiB of PCM, the plugin uses the Talkies result instead. Empty takes aren't sent. If a take is abandoned, the plugin drops queued segments and the remainder; a request already in flight may finish.
+When joining non-empty results, the plugin keeps existing terminal punctuation and otherwise restores the live mark at a sentence cut or adds a period at a forced cut before an uppercase word other than `I`, `I'm`, `I'll`, `I'd`, or `I've`.
+
+The plugin can use the joined result even if Talkies didn't finalize. An empty reply from a part with less than one second of voiced audio is skipped; if no text remains, a part with at least one second of voice returns no text, any request fails or times out, or the take exceeds 20 MiB of PCM, the plugin falls back to Talkies. If a take is abandoned, the plugin drops queued segments and the remainder; a request already in flight may finish.
 
 The request is a standard multipart upload (`model`, `file`, `response_format=json`) and the plugin reads `text` from the JSON reply, so any server that implements the OpenAI transcription API works.
 

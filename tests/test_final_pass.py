@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 from websockets.sync.server import ServerConnection, serve
 
-from plugin.final_pass import pcm_wav
+from plugin.final_pass import FinalPass, PassResult, TakeAudio, pcm_wav
 from plugin.settings import FinalPassSettings, Settings
 from plugin.stream import TalkiesStreamSession
 
@@ -118,6 +118,7 @@ def test_whole_take_final_pass_over_loopback(
         state["status"] = 500
     if case == "empty_text":
         state["text"] = " \t "
+    pcm = tone(1000) if case == "empty_text" else AUDIO
     sends_audio = case != "empty_audio"
     expects_upload = case not in ("empty_audio", "over_cap")
 
@@ -149,11 +150,11 @@ def test_whole_take_final_pass_over_loopback(
     with talkies_wire(talkies) as ws_url:
         session = new_session(ws_url, url, timeout=timeout)
         if sends_audio:
-            session.push_audio(AUDIO[:137])  # Split on an odd byte, as allowed by the Hermes ABC.
+            session.push_audio(pcm[:137])  # Split on an odd byte, as allowed by the Hermes ABC.
             if case == "talkies_error":
                 assert talkies_closed.wait(2)
                 assert session._done.wait(2)
-            session.push_audio(AUDIO[137:])
+            session.push_audio(pcm[137:])
         assert not requested.is_set()
         with caplog.at_level("INFO"), ThreadPoolExecutor() as pool:
             started = monotonic()
@@ -186,7 +187,7 @@ def test_whole_take_final_pass_over_loopback(
         assert fields["model"] == MODEL.encode()
         assert fields["response_format"] == b"json"
         with wave.open(io.BytesIO(fields["file"]), "rb") as audio:
-            assert audio.readframes(audio.getnframes()) == AUDIO  # Whole take, no Talkies-only padding.
+            assert audio.readframes(audio.getnframes()) == pcm  # Whole take, no Talkies-only padding.
     metrics = [record.getMessage() for record in caplog.records if "Talkies final pass" in record.getMessage()]
     assert len(metrics) == 1
     assert f"outcome={outcome}" in metrics[0]
@@ -298,11 +299,11 @@ def test_punctuated_pauses_upload_before_stop_in_order_without_losing_pcm(
     state["responses"] = [(200, "  First sentence.\n"), (200, "Second one!"), (200, "\tAnd the tail. ")]
     stages = [
         (tone(6000) + quiet(900), "Too early."),
-        (tone(40000, 3500) + quiet(700), "Still talking"),
-        (tone(300), "First sentence."),
-        (quiet(100), "First sentence."),
-        (quiet(600), "First sentence."),
-        (tone(46000, 4700) + quiet(700), "First sentence. Second one!"),
+        (tone(10000, 3500) + quiet(500), "Still talking"),
+        (tone(300) + quiet(100), "First sentence."),
+        (quiet(200), "First sentence."),
+        (quiet(200), "First sentence."),
+        (tone(16000, 4700) + quiet(500), "First sentence. Second one!"),
         (tone(300, 6200), "First sentence. Second one! And the tail"),
     ]
     with scripted_talkies(stages) as (ws_url, saw_end), caplog.at_level("INFO"):
@@ -330,21 +331,21 @@ def test_punctuated_pauses_upload_before_stop_in_order_without_losing_pcm(
             respond.set()
             session.finalize()
     second, tail_pcm = read_upload(uploads), read_upload(uploads)
-    assert first == b"".join(pcm for pcm, _ in stages[:3]) + quiet(350)
-    assert second == quiet(350) + tone(46000, 4700) + quiet(350)
-    assert tail_pcm == quiet(350) + stages[-1][0]
+    assert first == b"".join(pcm for pcm, _ in stages[:3]) + quiet(150)
+    assert second == quiet(250) + tone(16000, 4700) + quiet(250)
+    assert tail_pcm == quiet(250) + stages[-1][0]
     assert uploads.empty()
-    assert "outcome=used segments=3" in caplog.text
+    assert "outcome=used segments=3 forced=0" in caplog.text
 
 
 @pytest.mark.parametrize("case", ["short", "continuous", "max_then_pause"])
 def test_take_only_cuts_at_qualified_pauses(
-    case: str, speaches: tuple[str, dict[str, Any], Event, Event],
+    case: str, speaches: tuple[str, dict[str, Any], Event, Event], caplog: pytest.LogCaptureFixture,
 ) -> None:
     url, state, _, respond = speaches
     uploads: Queue[bytes] = state["uploads"]
     respond.set()
-    before_max = tone(500) + quiet(100)
+    before_max = tone(500) + quiet(80)
     cross_max = tone(800, 4100)
     stages = [(tone(100) + quiet(100), "Short.")] if case == "short" else [
         (before_max, "No punctuation"), (cross_max, "Still no punctuation"),
@@ -352,8 +353,8 @@ def test_take_only_cuts_at_qualified_pauses(
     if case == "max_then_pause":
         state["responses"] = [(200, "First part"), (200, "and the remainder")]
         stages.extend([(quiet(100), "At a pause"), (tone(200), "And I go on")])
-    with scripted_talkies(stages) as (ws_url, _):
-        session = new_session(ws_url, url, segment_min_s=0.4, segment_max_s=1.2, segment_pause_ms=100)
+    with scripted_talkies(stages) as (ws_url, _), caplog.at_level("INFO"):
+        session = new_session(ws_url, url, segment_min_s=0.4, segment_max_s=1.2, min_silence_ms=100)
         try:
             for pcm, text in stages[:2]:
                 push_stage(session, (pcm, text))
@@ -366,6 +367,7 @@ def test_take_only_cuts_at_qualified_pauses(
                     push_stage(session, stages[3])
                 assert session.finalize()["transcript"] == "First part and the remainder"
                 assert read_upload(uploads) == quiet(50) + stages[3][0]
+                assert "outcome=used segments=2 forced=1" in caplog.text
             else:
                 assert session.finalize()["transcript"] == "Refined, with punctuation."
                 assert read_upload(uploads) == b"".join(pcm for pcm, _ in stages)
@@ -376,6 +378,7 @@ def test_take_only_cuts_at_qualified_pauses(
 
 @pytest.mark.parametrize(("case", "outcome"), [
     ("segment_error", "fallback:http_500"), ("tail_error", "fallback:http_503"),
+    ("tail_empty", "fallback:empty_text"),
     ("segment_timeout", "fallback:timeout"), ("stop_budget", "fallback:timeout"), ("audio_limit", "fallback:audio_limit"),
 ])
 def test_segmented_take_uses_only_live_text_on_fallback(
@@ -384,9 +387,11 @@ def test_segmented_take_uses_only_live_text_on_fallback(
 ) -> None:
     url, state, _, respond = speaches
     uploads: Queue[bytes] = state["uploads"]
-    stages = [(tone(600) + quiet(100), "First."), (tone(200), "First. Then more")]
+    tail = tone(1000) if case == "tail_empty" else tone(200)
+    stages = [(tone(600) + quiet(100), "First."), (tail, "First. Then more")]
     state["responses"] = [
-        (500 if case == "segment_error" else 200, "Do not use this."), (503, "Do not use this either."),
+        (500 if case == "segment_error" else 200, "Do not use this."),
+        (200, "") if case == "tail_empty" else (503, "Do not use this either."),
     ]
     if case == "stop_budget":
         monkeypatch.setattr("plugin.stream._FINALIZE_TIMEOUT", 0.4)
@@ -397,7 +402,7 @@ def test_segmented_take_uses_only_live_text_on_fallback(
         monkeypatch.setattr("plugin.final_pass.MAX_PCM_BYTES", len(stages[0][0]))
     timeout = 0.5 if case == "segment_timeout" else 3
     with scripted_talkies(stages) as (ws_url, _), caplog.at_level("INFO"):
-        session = new_session(ws_url, url, timeout=timeout, segment_min_s=0.4, segment_max_s=1.2, segment_pause_ms=100)
+        session = new_session(ws_url, url, timeout=timeout, segment_min_s=0.4, segment_max_s=1.2, min_silence_ms=100)
         push_stage(session, stages[0])
         try:
             assert read_upload(uploads) == tone(600) + quiet(50)
@@ -411,12 +416,124 @@ def test_segmented_take_uses_only_live_text_on_fallback(
         finally:
             respond.set()
         assert session._done.wait(1.5)
-    if case == "tail_error":
+    if case in ("tail_error", "tail_empty"):
         assert read_upload(uploads) == quiet(50) + stages[1][0]
     with pytest.raises(Empty):
         uploads.get(timeout=0.15)
     assert f"outcome={outcome} segments={1 if case == 'audio_limit' else 2}" in caplog.text
     assert "Do not use this" not in caplog.text
+
+
+def stop_take(take: TakeAudio) -> PassResult:
+    started = monotonic()
+    attempt = take.start(started, started + 3)
+    return attempt.wait(started) if isinstance(attempt, FinalPass) else attempt
+
+
+@pytest.mark.parametrize("click", [False, True], ids=["silent", "click"])
+def test_sentence_cut_keeps_refinement_when_tail_has_no_words(
+    click: bool, speaches: tuple[str, dict[str, Any], Event, Event],
+) -> None:
+    url, state, _, respond = speaches
+    uploads: Queue[bytes] = state["uploads"]
+    state["responses"] = [(200, "Refined sentence."), (200, "")]
+    respond.set()
+    take = TakeAudio(FinalPassSettings(url, MODEL, "", 2, 0.4, 2, 100))
+    speech = tone(1200)
+    take.append(speech + quiet(100))
+    take.update_text("Live sentence.")
+    assert read_upload(uploads) == speech + quiet(50)
+    tail = quiet(20) + (pack("<h", 32767) if click else pack("<h", 12)) + quiet(100)
+    take.append(tail)
+    result = stop_take(take)
+    assert (result.outcome, result.text) == ("used", "Refined sentence.")
+    if click:
+        assert read_upload(uploads) == quiet(50) + tail
+    assert uploads.empty()
+
+
+@pytest.mark.parametrize("pcm", [quiet(200), quiet(180) + bytes(30)], ids=["full-frames", "partial-frame"])
+def test_quiet_take_does_not_upload(
+    pcm: bytes, speaches: tuple[str, dict[str, Any], Event, Event],
+) -> None:
+    url, _, requested, respond = speaches
+    respond.set()
+    take = TakeAudio(FinalPassSettings(url, MODEL, "", 2))
+    take.append(pcm)
+    assert stop_take(take).outcome == "fallback:empty_audio"
+    assert not requested.is_set()
+
+
+@pytest.mark.parametrize("brief_pause", [False, True], ids=["late-during-voice", "voice-resumed"])
+def test_live_mark_does_not_carry_into_next_pause(
+    brief_pause: bool, speaches: tuple[str, dict[str, Any], Event, Event],
+) -> None:
+    url, state, requested, respond = speaches
+    respond.set()
+    take = TakeAudio(FinalPassSettings(url, MODEL, "", 2, 0.4, 2, 100))
+    speech = tone(600) + (quiet(40) if brief_pause else b"")
+    take.append(speech)
+    take.update_text("That was the previous sentence.")
+    resumed = tone(80) if brief_pause else b""
+    take.append(resumed + quiet(120))
+    assert stop_take(take).outcome == "used"
+    assert requested.is_set()
+    assert read_upload(state["uploads"]) == speech + resumed + quiet(120)
+    assert state["uploads"].empty()
+
+
+@pytest.mark.parametrize(("speech_before_mark", "live", "first", "second", "expected"), [
+    (600, "Live.", "First clause,", "second clause", "First clause. second clause"),
+    (600, "Live.", 'First clause?"', "Second clause", 'First clause?" Second clause'),
+    (600, "Live!", "First clause:", "Second clause", "First clause! Second clause"),
+    (900, "Live", "First clause;", "Second clause", "First clause. Second clause"),
+    (900, "Live", "First clause,", "I continued", "First clause, I continued"),
+    (900, "Live", "First clause,", "I’ll continue", "First clause, I’ll continue"),
+    (900, "Live", "First clause:", "It continued", "First clause. It continued"),
+])
+def test_join_repairs_only_previous_part(
+    speech_before_mark: int, live: str, first: str, second: str, expected: str,
+    speaches: tuple[str, dict[str, Any], Event, Event],
+) -> None:
+    url, state, _, respond = speaches
+    uploads: Queue[bytes] = state["uploads"]
+    state["responses"] = [(200, first), (200, second)]
+    respond.set()
+    take = TakeAudio(FinalPassSettings(url, MODEL, "", 2, 0.4, 0.9, 100))
+    speech = tone(speech_before_mark)
+    take.append(speech + quiet(100))
+    take.update_text(live)
+    assert read_upload(uploads) == speech + quiet(50)
+    take.append(tone(200))
+    result = stop_take(take)
+    assert (result.outcome, result.text) == ("used", expected)
+    assert read_upload(uploads) == quiet(50) + tone(200)
+    assert uploads.empty()
+
+
+def test_forced_cut_uses_longest_completed_pause(
+    speaches: tuple[str, dict[str, Any], Event, Event],
+) -> None:
+    url, state, _, respond = speaches
+    uploads: Queue[bytes] = state["uploads"]
+    respond.set()
+    take = TakeAudio(FinalPassSettings(url, MODEL, "", 2, 0.4, 1.8, 100))
+    too_early = tone(20) + quiet(360)
+    speech = tone(200)
+    longest = quiet(300)
+    remainder = tone(300, 4700) + quiet(120) + tone(240)
+    take.append(too_early + speech + longest + remainder)  # 1.54 s; no cut yet.
+    assert uploads.empty()
+    crossing = tone(300, 6400)
+    take.append(crossing)  # Cross the maximum during speech, not during the next pause.
+    assert read_upload(uploads) == too_early + speech + quiet(150)
+    next_crossing = tone(700)
+    take.append(next_crossing)
+    # The shorter pause was already scanned but now belongs to the next segment.
+    assert read_upload(uploads) == quiet(150) + tone(300, 4700) + quiet(60)
+    assert stop_take(take).outcome == "used"
+    assert read_upload(uploads) == quiet(60) + tone(240) + crossing + next_crossing
+    assert uploads.empty()
 
 
 def test_wav_wrap_preserves_samples_and_parameters() -> None:

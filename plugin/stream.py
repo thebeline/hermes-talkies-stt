@@ -202,7 +202,8 @@ class TalkiesStreamSession(TranscriptionStreamSession):
 
     def _abandon_audio(self) -> None:
         self._take.abandon()
-        log_take(self._take.size, PassResult("fallback:abandoned"), stop_to_text_s=0.0, segments=self._take.segments)
+        log_take(self._take.size, PassResult("fallback:abandoned"), stop_to_text_s=0.0,
+                 segments=self._take.segments, forced=self._take.forced)
 
     def _force_idle_cleanup(self) -> None:
         with self._lock:
@@ -267,7 +268,8 @@ class TalkiesStreamSession(TranscriptionStreamSession):
         else:
             final = self._wait_for_live(deadline)
         if not self._take.abandoned:
-            log_take(self._take.size, result, stop_to_text_s=monotonic() - started, segments=self._take.segments)
+            log_take(self._take.size, result, stop_to_text_s=monotonic() - started,
+                     segments=self._take.segments, forced=self._take.forced)
         return final
 
     def _bound_remaining_wire(self, deadline: float) -> None:

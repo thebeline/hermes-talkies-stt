@@ -14,9 +14,9 @@ from hermes_cli.config import load_config
 PROVIDER = "talkies"
 DEFAULT_MODEL = "nemotron-3.5-asr-0.6b"
 DEFAULT_FINAL_PASS_MODEL = "istupakov/parakeet-tdt-0.6b-v2-onnx"
-_SEGMENT_MIN_S = 45
-_SEGMENT_MAX_S = 90
-_SEGMENT_PAUSE_MS = 700
+_SEGMENT_MIN_S = 15
+_SEGMENT_MAX_S = 30
+_MIN_SILENCE_MS = 500
 _FINAL_PASS = "stt.talkies.final_pass"
 ASR_PATH = "/v1/audio/transcriptions"
 STREAM_PATH = ASR_PATH + "/stream"
@@ -39,7 +39,7 @@ class FinalPassSettings:
     timeout_s: float
     segment_min_s: float = _SEGMENT_MIN_S
     segment_max_s: float = _SEGMENT_MAX_S
-    segment_pause_ms: float = _SEGMENT_PAUSE_MS
+    min_silence_ms: float = _MIN_SILENCE_MS
 
     @property
     def auth_headers(self) -> dict[str, str]:
@@ -166,13 +166,13 @@ def _final_pass_settings(raw: object) -> FinalPassSettings | None:
     timeout = _positive_final_pass_number(raw, "timeout_s", 6, "seconds")
     minimum = _positive_final_pass_number(raw, "segment_min_s", _SEGMENT_MIN_S, "seconds")
     maximum = _positive_final_pass_number(raw, "segment_max_s", _SEGMENT_MAX_S, "seconds")
-    pause = _positive_final_pass_number(raw, "segment_pause_ms", _SEGMENT_PAUSE_MS, "milliseconds")
+    silence = _positive_final_pass_number(raw, "min_silence_ms", _MIN_SILENCE_MS, "milliseconds")
     if maximum < minimum:
         raise TalkiesError(f"{_FINAL_PASS}.segment_max_s must be greater than or equal to segment_min_s")
     if not enabled:
         return None
     token = _bearer(env, f"{_FINAL_PASS}.token_env refers to a missing or invalid bearer token") if env else ""
-    return FinalPassSettings(url, model, token, timeout, minimum, maximum, pause)
+    return FinalPassSettings(url, model, token, timeout, minimum, maximum, silence)
 
 
 def load_settings(*, model: str | None = None) -> Settings:
