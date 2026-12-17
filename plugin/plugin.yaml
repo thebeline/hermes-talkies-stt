@@ -1,5 +1,5 @@
 name: talkies-stt
-version: "0.2.0"
+version: "0.3.0"
 description: Live dictation and file transcription through a self-hosted Talkies server.
 requires_hermes: ">=1.0.2"
 license: MIT
