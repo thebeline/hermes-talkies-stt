@@ -69,13 +69,19 @@ def pcm_wav(pcm: bytes | bytearray) -> BytesIO:
     return buf
 
 
-async def request_transcript(settings: FinalPassSettings, wav: BinaryIO, timeout_s: float) -> tuple[str, str]:
+async def request_transcript(
+    settings: FinalPassSettings, audio: BinaryIO, timeout_s: float, *,
+    filename: str = "take.wav", content_type: str | None = "audio/wav", language: str | None = None,
+) -> tuple[str, str]:
     """Return normalized text and a log-safe outcome; enforce a total HTTP deadline."""
+    form = {"model": settings.model, "response_format": "json"}
+    if language is not None:
+        form["language"] = language
     async with asyncio.timeout(timeout_s):
         async with httpx.AsyncClient(timeout=timeout_s, trust_env=False, follow_redirects=False) as client:
             response = await client.post(
-                settings.url, data={"model": settings.model, "response_format": "json"},
-                files={"file": ("take.wav", wav, "audio/wav")}, headers=settings.auth_headers,
+                settings.url, data=form,
+                files={"file": (filename, audio, content_type)}, headers=settings.auth_headers,
             )
         if not response.is_success:
             return "", f"fallback:http_{response.status_code}"
