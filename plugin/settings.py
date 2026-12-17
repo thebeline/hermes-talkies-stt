@@ -14,6 +14,9 @@ from hermes_cli.config import load_config
 PROVIDER = "talkies"
 DEFAULT_MODEL = "nemotron-3.5-asr-0.6b"
 DEFAULT_FINAL_PASS_MODEL = "istupakov/parakeet-tdt-0.6b-v2-onnx"
+_SEGMENT_MIN_S = 45
+_SEGMENT_MAX_S = 120
+_SEGMENT_PAUSE_MS = 700
 _FINAL_PASS = "stt.talkies.final_pass"
 ASR_PATH = "/v1/audio/transcriptions"
 STREAM_PATH = ASR_PATH + "/stream"
@@ -34,6 +37,9 @@ class FinalPassSettings:
     model: str
     token: str = field(repr=False)
     timeout_s: float
+    segment_min_s: float = _SEGMENT_MIN_S
+    segment_max_s: float = _SEGMENT_MAX_S
+    segment_pause_ms: float = _SEGMENT_PAUSE_MS
 
     @property
     def auth_headers(self) -> dict[str, str]:
@@ -133,6 +139,16 @@ def final_pass_url(origin: str) -> str:
     raise TalkiesError(f"Set {_FINAL_PASS}.url to an https:// origin without credentials")
 
 
+def _positive_final_pass_number(raw: dict[str, Any], key: str, default: float, unit: str) -> float:
+    value = raw.get(key, default)
+    try:
+        if type(value) in (int, float) and math.isfinite(value) and value > 0:
+            return float(value)
+    except OverflowError:
+        pass
+    raise TalkiesError(f"{_FINAL_PASS}.{key} must be a positive finite number of {unit}")
+
+
 def _final_pass_settings(raw: object) -> FinalPassSettings | None:
     if raw is None:
         return None
@@ -147,16 +163,16 @@ def _final_pass_settings(raw: object) -> FinalPassSettings | None:
     env = _text(raw, "token_env", prefix=_FINAL_PASS)
     if env:
         _check_token_env(env, _FINAL_PASS)
-    timeout = raw.get("timeout_s", 6)
-    try:
-        if type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0:
-            if not enabled:
-                return None
-            token = _bearer(env, f"{_FINAL_PASS}.token_env refers to a missing or invalid bearer token") if env else ""
-            return FinalPassSettings(url, model, token, float(timeout))
-    except OverflowError:
-        pass
-    raise TalkiesError(f"{_FINAL_PASS}.timeout_s must be a positive number of seconds")
+    timeout = _positive_final_pass_number(raw, "timeout_s", 6, "seconds")
+    minimum = _positive_final_pass_number(raw, "segment_min_s", _SEGMENT_MIN_S, "seconds")
+    maximum = _positive_final_pass_number(raw, "segment_max_s", _SEGMENT_MAX_S, "seconds")
+    pause = _positive_final_pass_number(raw, "segment_pause_ms", _SEGMENT_PAUSE_MS, "milliseconds")
+    if maximum < minimum:
+        raise TalkiesError(f"{_FINAL_PASS}.segment_max_s must be greater than or equal to segment_min_s")
+    if not enabled:
+        return None
+    token = _bearer(env, f"{_FINAL_PASS}.token_env refers to a missing or invalid bearer token") if env else ""
+    return FinalPassSettings(url, model, token, timeout, minimum, maximum, pause)
 
 
 def load_settings(*, model: str | None = None) -> Settings:

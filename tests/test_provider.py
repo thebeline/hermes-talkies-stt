@@ -146,6 +146,28 @@ def test_final_pass_rejects_invalid_config_safely(
     assert "dummy-secret" not in str(rejected.value)
 
 
+@pytest.mark.parametrize("field", ["segment_min_s", "segment_max_s", "segment_pause_ms"])
+@pytest.mark.parametrize("value", ["true", "0", "-1", ".inf", ".nan", "'700'", "null"])
+def test_final_pass_rejects_invalid_segment_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str,
+) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://speaches.example.com\n"
+                      f"      {field}: {value}\n")
+    with pytest.raises(TalkiesError, match=rf"stt\.talkies\.final_pass\.{field}"):
+        load_settings()
+
+
+def test_final_pass_rejects_max_below_min(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
+    _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://speaches.example.com\n"
+                      "      segment_min_s: 45.5\n      segment_max_s: 45\n")
+    with pytest.raises(TalkiesError, match=r"stt\.talkies\.final_pass\.segment_max_s.*segment_min_s"):
+        load_settings()
+
+
 def test_final_pass_opt_in_and_default_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("TALKIES_STT_TOKEN", "dummy-local-test-token")
@@ -157,6 +179,7 @@ def test_final_pass_opt_in_and_default_settings(tmp_path: Path, monkeypatch: pyt
     assert final_pass.url == "https://example.test/v1/audio/transcriptions"
     assert final_pass.model == "istupakov/parakeet-tdt-0.6b-v2-onnx"
     assert final_pass.timeout_s == 6
+    assert (final_pass.segment_min_s, final_pass.segment_max_s, final_pass.segment_pause_ms) == (45, 120, 700)
     assert final_pass.auth_headers == {}
     monkeypatch.setenv("TEST_SPEACHES_TOKEN", "dummy-speaches-token")
     _write_stt_config(tmp_path, talkies="    final_pass:\n      enabled: true\n      url: https://example.test\n"

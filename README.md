@@ -67,22 +67,27 @@ Settings below are relative to `stt.talkies` unless noted otherwise.
 | `partial_mode` | `auto` (default) uses `delta` for Nemotron and `snapshot` for Sherpa and other models. Override if your model emits a different partial format. |
 | `partial_tail_words` | Defaults to `0` (0–1000), sending the full live hypothesis to Hermes's native dictation renderer. A positive value shows only the last N words, prefixed `… ` when truncated. The final transcript is not clipped. |
 | `stt.language` | Hermes language hint; the plugin sends `en` if Hermes does not supply a hint. Vocabulary prompts are not supported. |
-| `final_pass.enabled` | Defaults to `false`. At Stop, sends the complete recording to Speaches; live text and file transcription still come from Talkies. |
+| `final_pass.enabled` | Defaults to `false`. Enables Speaches for the final dictation text; live text and file transcription still come from Talkies. |
 | `final_pass.url` | Required when enabled. An `https://` origin with no path, query, fragment, or credentials. |
 | `final_pass.model` | Defaults to `istupakov/parakeet-tdt-0.6b-v2-onnx`. The model must be available on Speaches. |
 | `final_pass.token_env` | Optional environment variable name for the Speaches bearer token. Omit to send no auth header. |
-| `final_pass.timeout_s` | Positive number, defaults to `6`. The request runs alongside the Talkies flush, within the plugin's 18-second overall finalize budget. |
+| `final_pass.timeout_s` | Positive finite number, defaults to `6`. Timeout per request. At Stop, the tail and any outstanding requests share the plugin's 18-second finalize budget, so values above 18 cannot extend the wait. |
+| `final_pass.segment_min_s` | Positive finite number, defaults to `45`. Minimum elapsed audio in the current segment before a sentence boundary can trigger a cut. Not a disable switch. |
+| `final_pass.segment_max_s` | Positive finite number, defaults to `120` and must be at least `segment_min_s`. Once reached, the plugin can cut at a pause without sentence punctuation. |
+| `final_pass.segment_pause_ms` | Positive finite number, defaults to `700`. Minimum time the audio must stay quiet before the plugin can cut. |
 
 ### Optional Speaches final pass
 
-A non-empty Speaches response received within budget replaces the live text at Stop, even if the Talkies stream did not finalize. If Speaches fails, times out, returns no text, or the take exceeds the 20 MiB PCM buffer limit, the plugin falls back to Talkies. Empty and abandoned takes aren't sent to Speaches.
+While you record, the plugin looks for a quiet pause after the minimum segment duration when the live text ends in `.`, `?`, or `!`. After the maximum duration it no longer requires punctuation, but still waits for a pause. It cuts in the middle of the quiet audio and sends each segment to Speaches in order, one at a time. At Stop it sends the remaining audio; a short take is sent in one request at Stop.
+
+If all parts return non-empty text in time, the plugin joins them in order and uses the result even if Talkies didn't finalize. If any part fails, times out or returns no text, or the take exceeds 20 MiB of PCM, the plugin uses the Talkies result instead. Empty takes aren't sent. If a take is abandoned, the plugin drops queued segments and the remainder; a request already in flight may finish.
 
 **Measurements from one deployment, not expected performance:** a 6.625-second clip took 0.4–0.6 seconds warm and 23.7 seconds on the first request; a 59.625-second clip took about 1.7 seconds warm. The first request would have exceeded the default timeout. If cold loads cause repeated fallbacks, [Speaches can keep the STT model loaded](https://speaches.ai/configuration/#speaches.config.Config.stt_model_ttl) with `STT_MODEL_TTL=-1`, at the cost of keeping its memory allocated.
 
 ## Disclosure
 
 - **Talkies:** The plugin sends microphone frames by WebSocket to the configured Talkies server at `/v1/audio/transcriptions/stream`. For file transcription it reads the audio file supplied by Hermes and uploads it as multipart audio to `/v1/audio/transcriptions` on the same server. Talkies determines file codec and size support.
-- **Speaches (optional):** At Stop, the plugin sends the full take as a WAV to `/v1/audio/transcriptions` on the configured Speaches server. The PCM buffer is in memory; the plugin does not save this WAV to disk.
+- **Speaches (optional):** The plugin sends WAV segments to `/v1/audio/transcriptions` on the configured Speaches server during recording and sends the remainder at Stop. It keeps the audio in memory and does not save WAVs to disk.
 - **Credentials:** Set `token_env` to a variable name. Hermes resolves the token from its secret scope; the plugin sends it only as a bearer header to the server it's for. Never put token values in the configuration or a URL.
 - **Telemetry:** The plugin sends no telemetry. It logs timing and outcomes locally without transcript text or credentials. It runs no shell commands; its workers are scoped to dictation sessions.
 
