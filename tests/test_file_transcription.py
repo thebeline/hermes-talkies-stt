@@ -148,7 +148,7 @@ def test_file_transcription_routes_and_preserves_upload(
 
     (summary,) = (record.getMessage() for record in caplog.records if record.name == "plugin")
     assert summary.startswith("Talkies file transcription ")
-    assert f"final_pass={pass_outcome}" in summary
+    assert f"final_pass_outcome={pass_outcome}" in summary
     served_by = "final_pass" if pass_outcome == "used" else "talkies_batch" if result["success"] else "none"
     assert f"served_by={served_by}" in summary
     assert f"outcome={'success' if result['success'] else 'failure'}" in summary

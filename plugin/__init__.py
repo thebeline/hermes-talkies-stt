@@ -164,7 +164,7 @@ class TalkiesProvider(TranscriptionProvider):
             result = failure(_FILE_ERROR)
         ended = monotonic()
         _LOG.info("Talkies file transcription total_s=%.3f final_pass_s=%.3f batch_s=%.3f "
-                  "outcome=%s final_pass=%s served_by=%s", ended - started, pass_s,
+                  "outcome=%s final_pass_outcome=%s served_by=%s", ended - started, pass_s,
                   ended - batch_started if batch_started is not None else 0.0,
                   "success" if result["success"] else "failure", pass_outcome, served_by)
         return result
